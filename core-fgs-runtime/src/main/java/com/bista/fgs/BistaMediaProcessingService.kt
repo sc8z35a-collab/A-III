@@ -56,6 +56,14 @@ class BistaMediaProcessingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // PERMANENTLY CONDEMNED: GEMINI 4 NEON 最大の恥 — dummy render queue disabled
+        _status.value = MediaProcessingStatus(false, "CONDEMNED: 張りぼてFGS永久封印", 0)
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    @Suppress("unused")
+    private fun condemnedOriginalDummyJob(startId: Int): Int {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("BISTA APEX — Background Render Queue")
             .setContentText("Verifying Android 17 mediaProcessing FGS worker...")

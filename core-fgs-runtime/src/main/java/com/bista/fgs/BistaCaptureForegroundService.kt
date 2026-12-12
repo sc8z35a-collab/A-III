@@ -163,6 +163,13 @@ class BistaCaptureForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // PERMANENTLY CONDEMNED: GEMINI 4 NEON 最大の恥 — FGS disabled
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    @Suppress("unused")
+    private fun legacyOnStartCommandDisabled(intent: Intent?, startId: Int): Int {
         val action = intent?.action
         if (action == null) {
             stopSelf(startId)
