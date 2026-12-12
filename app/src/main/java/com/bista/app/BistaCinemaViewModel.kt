@@ -47,6 +47,8 @@ class BistaCinemaViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun setNativeDiagnosticPath(path: String) = controller.setNativeDiagnosticPath(path)
+
     fun startCamera() = controller.startCamera()
 
     fun pauseCameraIfNotRecording() = controller.stopCameraIfNotRecording()

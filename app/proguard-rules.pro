@@ -1,2 +1,1 @@
--keep class com.bista.camera.ndk.BistaNativeBridge { *; }
--keep class com.bista.fgs.** { *; }
+-keep class com.bista.** { *; }

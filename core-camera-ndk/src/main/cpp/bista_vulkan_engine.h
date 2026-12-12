@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -97,6 +98,10 @@ public:
         int64_t exposureNs);
 
     bool copyWaveformScope(int32_t* outBins2048);
+    std::string lastError() const;
+
+    static void setDiagnosticPath(const std::string& path);
+    static void writeBreadcrumb(const char* stage);
 
 private:
     struct CachedYuvPipeline {
@@ -244,6 +249,8 @@ private:
     uint64_t frameCounter_ = 0;
     uint32_t ping_ = 0;
     bool historyPrimed_ = false;
+    mutable std::mutex errMu_;
+    std::string lastError_;
 };
 
 } // namespace bista

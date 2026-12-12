@@ -17,8 +17,8 @@ android {
         applicationId = "com.bista.apex.lab"
         minSdk = 37
         targetSdk = 37
-        versionCode = 2
-        versionName = "0.2.0-phase1-cinema"
+        versionCode = 3
+        versionName = "0.2.1-phase1-hotfix1"
 
         ndk {
             abiFilters += "arm64-v8a"

@@ -90,12 +90,6 @@ fun BistaCinemaScreen(
     var proTab by remember { mutableIntStateOf(0) } // 0=EXP, 1=FOCUS, 2=WB/OIS, 3=MODE
     var focusReticlePos by remember { mutableStateOf<Offset?>(null) }
 
-    LaunchedEffect(hasRequiredPermissions) {
-        if (hasRequiredPermissions) {
-            viewModel.startCamera()
-        }
-    }
-
     LaunchedEffect(cfg.frontSoftboxOn, cfg.lens) {
         onSetWindowMaxBrightness(cfg.frontSoftboxOn && cfg.lens.isFront)
     }
