@@ -37,7 +37,7 @@ object BistaCrashGuard {
                 val pw = PrintWriter(sw)
                 pw.println("BISTA Crash Report (${Date()})")
                 pw.println("Device: ${Build.BRAND} ${Build.MODEL} (${Build.DEVICE}) / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-                pw.println("Thread: ${thread.name} (id=${thread.id})")
+                pw.println("Thread: ${thread.name} (id=${thread.threadId()})")
                 val stage = readNativeStage(appCtx)
                 if (!stage.isNullOrBlank()) {
                     pw.println("Last Native Stage: $stage")
@@ -68,6 +68,7 @@ object BistaCrashGuard {
     fun clearLastCrash(context: Context) {
         try {
             File(context.applicationContext.filesDir, CRASH_FILE).delete()
+            File(context.applicationContext.filesDir, NATIVE_STAGE_FILE).delete()
         } catch (_: Throwable) {}
     }
 

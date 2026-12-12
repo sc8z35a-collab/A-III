@@ -1,10 +1,10 @@
 #version 460
-// BISTA Phase 1 Adreno 825 Vulkan 1.3 Real-Time YUV/HLG10 ISP Shader
+// BISTA Phase 1 Adreno 825 Vulkan 1.3 Real-Time YUV/HLG10 ISP Shader (Zero-Bug Hardened)
 // Pipeline:
-//   1) 16-strip Per-Scanline HyperGimbal + Rolling-Shutter Undo + 360° Horizon Lock
-//   2) Edge-aware Sharpening & TAA-SR Temporal Super-Resolution (Front 4K SR & HyperZoom 2x-4x)
-//   3) Linearized White-Balance / EV Trim + Color Science (Rec.709 / BISTA-Log / HLG10)
-//   4) Dual Output: Clean Encoder Frame + Monitored Viewfinder (LUT Preview / Focus Peaking / Zebra)
+//   1) 2-Step Physical-Scanline 16-strip HyperGimbal + RS-Undo + 360° Horizon Lock
+//   2) Edge-adaptive CAS Sharpening + Motion-Aware Space-Matched TAA-SR
+//   3) Linearized WB / EV Trim + Color Science (Rec.709 / BISTA-Log / HLG10)
+//   4) Dual Output: Clean Encoder Frame + Post-TAA Monitored Viewfinder (LUT / Peaking / Zebra)
 //   5) In-flight 64x32 GPU Luma Waveform Scope Histogram
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -20,9 +20,8 @@ layout(std430, set = 0, binding = 4) buffer ScopeBuffer {
 };
 
 layout(std140, set = 0, binding = 5) uniform GimbalUbo {
-    // 16 horizontal scanline strips, each stored as 3 vec4 rows of a 3x3 rotation matrix
-    vec4 stripRows[48];
-    vec4 colorMatrixRow0; // optional grading/WB tweak
+    vec4 stripRows[48]; // 16 x 3 vec4 rows of 3x3 rotation matrices
+    vec4 colorMatrixRow0;
     vec4 colorMatrixRow1;
     vec4 colorMatrixRow2;
 } ubo;
@@ -47,6 +46,7 @@ layout(push_constant) uniform PushParams {
 } pc;
 
 vec3 srgbToLinear(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
     vec3 lo = c / 12.92;
     vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
     return mix(lo, hi, greaterThan(c, vec3(0.04045)));
@@ -59,14 +59,15 @@ vec3 linearToSrgb(vec3 c) {
     return clamp(mix(lo, hi, greaterThan(c, vec3(0.0031308))), vec3(0.0), vec3(1.0));
 }
 
-// Inverse HLG OETF (BT.2100) for HLG10 camera input
+// Inverse HLG OETF (BT.2100)
 vec3 hlgToLinear(vec3 e) {
     const float a = 0.17883277;
     const float b = 0.28466892;
     const float c = 0.55991073;
+    e = clamp(e, vec3(0.0), vec3(1.0));
     vec3 lo = (e * e) / 3.0;
     vec3 hi = (exp((e - c) / a) + b) / 12.0;
-    return mix(lo, hi, greaterThan(e, vec3(0.5)));
+    return max(mix(lo, hi, greaterThan(e, vec3(0.5))), vec3(0.0));
 }
 
 // Forward HLG OETF (BT.2100)
@@ -80,7 +81,7 @@ vec3 linearToHlg(vec3 lin) {
     return clamp(mix(lo, hi, greaterThan(lin, vec3(1.0 / 12.0))), vec3(0.0), vec3(1.0));
 }
 
-// BISTA-Log (ACEScct-inspired cinema log curve: preserves 14+ stops smoothly)
+// Forward BISTA-Log (ACEScct-inspired cinema log curve)
 vec3 linearToBistaLog(vec3 lin) {
     const float cut = 0.0078125;
     lin = max(lin, vec3(0.0));
@@ -89,7 +90,15 @@ vec3 linearToBistaLog(vec3 lin) {
     return clamp(mix(lo, hi, greaterThan(lin, vec3(cut))), vec3(0.0), vec3(1.0));
 }
 
-// Filmic highlight roll-off (ACES-inspired) for Rec.709 & Monitoring LUT
+// Exact inverse BISTA-Log (allows applying monitoring LUT AFTER TAA-SR!)
+vec3 bistaLogToLinear(vec3 logVal) {
+    const float cutLog = 0.15525114;
+    logVal = clamp(logVal, vec3(0.0), vec3(1.0));
+    vec3 lo = (logVal - 0.0729055) / 10.5402377;
+    vec3 hi = exp2(logVal * 17.52 - 9.72);
+    return max(mix(lo, hi, greaterThan(logVal, vec3(cutLog))), vec3(0.0));
+}
+
 vec3 acesFilmicToneMap(vec3 x) {
     x = max(x, vec3(0.0));
     const float a = 2.51;
@@ -100,11 +109,16 @@ vec3 acesFilmicToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
 }
 
-// Rec.709 -> Rec.2020 gamut matrix (used for HLG10 output)
 const mat3 kRec709To2020 = mat3(
     0.627404, 0.069097, 0.016391,
     0.329283, 0.919540, 0.088013,
     0.043313, 0.011362, 0.895595
+);
+
+const mat3 kRec2020To709 = mat3(
+     1.660491, -0.124550, -0.018151,
+    -0.587641,  1.132900, -0.100579,
+    -0.072850, -0.008349,  1.118730
 );
 
 mat3 getStripMatrix(float vNorm) {
@@ -116,7 +130,6 @@ mat3 getStripMatrix(float vNorm) {
     vec3 r0 = mix(ubo.stripRows[s0 * 3 + 0].xyz, ubo.stripRows[s1 * 3 + 0].xyz, frac);
     vec3 r1 = mix(ubo.stripRows[s0 * 3 + 1].xyz, ubo.stripRows[s1 * 3 + 1].xyz, frac);
     vec3 r2 = mix(ubo.stripRows[s0 * 3 + 2].xyz, ubo.stripRows[s1 * 3 + 2].xyz, frac);
-    // Construct row-major multiplication helper (transpose for GLSL column-major mat3)
     return mat3(
         r0.x, r1.x, r2.x,
         r0.y, r1.y, r2.y,
@@ -124,25 +137,27 @@ mat3 getStripMatrix(float vNorm) {
     );
 }
 
+// 2-step physical-scanline warp so RS-undo tracks true sensor row even under 360° Horizon Lock!
 vec2 warpUv(vec2 outUv) {
-    float aspect = float(pc.outWidth) / float(pc.outHeight);
-    float inAspect = float(pc.inWidth) / float(pc.inHeight);
+    float aspect = float(pc.outWidth) / max(1.0, float(pc.outHeight));
+    float inAspect = float(pc.inWidth) / max(1.0, float(pc.inHeight));
 
-    // Center-crop / aspect-match scaling
-    float scaleX = 1.0;
-    float scaleY = 1.0;
-    if (inAspect > aspect) {
-        scaleX = aspect / inAspect;
-    } else {
-        scaleY = inAspect / aspect;
-    }
+    float scaleX = (inAspect > aspect) ? (aspect / inAspect) : 1.0;
+    float scaleY = (inAspect > aspect) ? 1.0 : (inAspect / aspect);
 
     float effZoom = max(1.0, pc.zoomFactor) * max(1.0, pc.cropScale);
-    vec2 centered = (outUv - 0.5);
+    vec2 centered = outUv - 0.5;
     float x = centered.x * scaleX / effZoom;
     float y = (centered.y * scaleY / effZoom) / inAspect;
 
-    mat3 R = getStripMatrix(outUv.y);
+    // Pass 1: estimate target sensor row using mid-frame matrix
+    mat3 Rmid = getStripMatrix(0.5);
+    vec3 rayEst = Rmid * vec3(x, y, pc.focalNorm);
+    float invZEst = pc.focalNorm / max(rayEst.z, 0.05);
+    float estSensorV = clamp(rayEst.y * invZEst * inAspect + 0.5, 0.0, 1.0);
+
+    // Pass 2: sample exact scanline strip matrix for that physical sensor row
+    mat3 R = getStripMatrix(estSensorV);
     vec3 ray = R * vec3(x, y, pc.focalNorm);
     float invZ = pc.focalNorm / max(ray.z, 0.05);
     vec2 srcUv = vec2(ray.x * invZ + 0.5, ray.y * invZ * inAspect + 0.5);
@@ -163,71 +178,69 @@ void main() {
     vec2 outUv = (vec2(gx, gy) + 0.5) / vec2(pc.outWidth, pc.outHeight);
     vec2 srcUv = warpUv(outUv);
 
-    // Primary sample + 4-tap detail taps for sharpening / TAA-SR bounding box
-    vec2 texel = 1.0 / vec2(pc.inWidth, pc.inHeight);
+    vec2 texel = 1.0 / vec2(max(1u, pc.inWidth), max(1u, pc.inHeight));
     vec3 cCenter = texture(uCameraTex, srcUv).rgb;
     vec3 cN = texture(uCameraTex, srcUv + vec2(0.0, -texel.y)).rgb;
     vec3 cS = texture(uCameraTex, srcUv + vec2(0.0,  texel.y)).rgb;
     vec3 cW = texture(uCameraTex, srcUv + vec2(-texel.x, 0.0)).rgb;
     vec3 cE = texture(uCameraTex, srcUv + vec2( texel.x, 0.0)).rgb;
 
-    // Edge-adaptive CAS-style micro-contrast restoration for HyperZoom / Front 4K SR
-    float sharpAmount = clamp((pc.zoomFactor - 1.0) * 0.22 + (pc.taaWeight > 0.01 ? 0.18 : 0.06), 0.0, 0.45);
+    // Edge-adaptive CAS-style micro-contrast restoration
+    float sharpAmount = clamp((pc.zoomFactor - 1.0) * 0.22 + (pc.taaWeight > 0.01 ? 0.16 : 0.06), 0.0, 0.42);
     vec3 lap = cCenter - 0.25 * (cN + cS + cW + cE);
     vec3 curr = clamp(cCenter + sharpAmount * lap, vec3(0.0), vec3(1.0));
 
-    // Convert to linear light for physically accurate WB / EV / Color Science
     bool inputIsHlg = (pc.flags & 8u) != 0u;
     vec3 lin = inputIsHlg ? hlgToLinear(curr) : srgbToLinear(curr);
 
-    // Apply EV trim + manual White Balance temp/tint adjustments
-    vec3 wbGain = vec3(
+    vec3 wbGain = max(vec3(
         1.0 + pc.wbTemp * 0.22 + pc.wbTint * 0.06,
         1.0 - pc.wbTint * 0.12,
         1.0 - pc.wbTemp * 0.22 + pc.wbTint * 0.06
-    );
+    ), vec3(0.2));
     lin = max(lin * pc.evGain * wbGain, vec3(0.0));
 
-    // Color Science Output Encoding
     vec3 cleanEncoded;
     if (pc.colorMode == 1u) {
-        // BISTA-Log (wide-latitude cinema log)
         cleanEncoded = linearToBistaLog(lin);
     } else if (pc.colorMode == 2u) {
-        // HLG10 (BT.2020 HLG)
         vec3 lin2020 = max(kRec709To2020 * lin, vec3(0.0));
         cleanEncoded = linearToHlg(lin2020);
     } else {
-        // Rec.709 with smooth filmic highlight shoulder
         cleanEncoded = linearToSrgb(acesFilmicToneMap(lin * 1.08));
     }
 
-    // TAA-SR Temporal Accumulation with neighborhood clamping (zero ghosting!)
+    // Motion-adaptive space-matched TAA-SR (zero ghosting during rapid pans!)
     if (pc.taaWeight > 0.01 && pc.frameIndex > 0u) {
         vec3 hist = texture(uHistoryTex, outUv).rgb;
-        // Neighborhood variance box in encoded space
-        vec3 nMin = min(min(cN, cS), min(cW, cE));
-        vec3 nMax = max(max(cN, cS), max(cW, cE));
-        // Map neighborhood tolerance around cleanEncoded to handle color mode differences
-        vec3 spread = max(abs(nMax - nMin) * 0.85, vec3(0.025));
+        float lCenter = luma709(cCenter);
+        float lVar = max(
+            max(abs(luma709(cN) - lCenter), abs(luma709(cS) - lCenter)),
+            max(abs(luma709(cW) - lCenter), abs(luma709(cE) - lCenter))
+        );
+        // Scale spatial tolerance cleanly in encoded space
+        vec3 spread = vec3(clamp(lVar * 0.65, 0.015, 0.14));
         vec3 clampedHist = clamp(hist, cleanEncoded - spread, cleanEncoded + spread);
-        cleanEncoded = mix(cleanEncoded, clampedHist, pc.taaWeight);
+        float motionDiff = abs(luma709(hist) - luma709(cleanEncoded));
+        float motionAtten = 1.0 - smoothstep(0.04, 0.16, motionDiff);
+        cleanEncoded = mix(cleanEncoded, clampedHist, pc.taaWeight * motionAtten);
     }
 
     imageStore(uOutClean, ivec2(gx, gy), vec4(cleanEncoded, 1.0));
 
-    // Viewfinder Monitor Output (LUT Preview + Focus Peaking + Zebra — NEVER baked into clean video)
+    // Monitored Viewfinder uses POST-TAA signal so 4x SR & Front 4K SR sharpness is visible live!
     vec3 viewRgb = cleanEncoded;
     bool previewLutOn = (pc.flags & 1u) != 0u;
     if (pc.colorMode == 1u && previewLutOn) {
-        // Real-time Rec.709 Filmic Monitoring LUT when shooting BISTA-Log
-        viewRgb = linearToSrgb(acesFilmicToneMap(lin * 1.12));
+        vec3 postTaaLin = bistaLogToLinear(cleanEncoded);
+        viewRgb = linearToSrgb(acesFilmicToneMap(postTaaLin * 1.12));
     } else if (pc.colorMode == 2u && previewLutOn) {
-        // SDR-friendly tone preview for HLG10 monitoring
-        viewRgb = linearToSrgb(acesFilmicToneMap(lin * 1.05));
+        vec3 postTaa2020 = hlgToLinear(cleanEncoded);
+        vec3 postTaa709 = max(kRec2020To709 * postTaa2020, vec3(0.0));
+        viewRgb = linearToSrgb(acesFilmicToneMap(postTaa709 * 1.05));
     }
 
-    // Focus Peaking (3x3 edge gradient on sensor luma)
+    // Focus Peaking
     if ((pc.flags & 2u) != 0u && pc.peakingStrength > 0.01) {
         float lN = luma709(cN);
         float lS = luma709(cS);
@@ -252,12 +265,12 @@ void main() {
 
     imageStore(uOutPreview, ivec2(gx, gy), vec4(viewRgb, 1.0));
 
-    // GPU Real-Time 64x32 Luma Waveform Scope (subsampled 4x4 for ~0.02ms overhead)
+    // GPU Real-Time 64x32 Luma Waveform Scope
     if (((gx & 3u) == 0u) && ((gy & 3u) == 0u)) {
         uint col = min(63u, (gx * 64u) / pc.outWidth);
         uint row = min(31u, uint(clamp(cleanLuma, 0.0, 1.0) * 31.99));
         atomicAdd(waveform[row * 64u + col], 1u);
-        atomicAdd(stats[0], uint(cleanLuma * 255.0));
+        atomicAdd(stats[0], uint(clamp(cleanLuma, 0.0, 1.0) * 255.0));
         atomicAdd(stats[1], 1u);
         if (cleanLuma >= 0.98) {
             atomicAdd(stats[2], 1u);

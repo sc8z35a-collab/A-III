@@ -1,5 +1,6 @@
 package com.bista.app
 
+import android.graphics.PixelFormat
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.Canvas
@@ -12,13 +13,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -80,6 +80,7 @@ fun BistaCinemaScreen(
     hasRequiredPermissions: Boolean,
     onRequestPermissions: () -> Unit,
     onSwitchToLab: () -> Unit,
+    onOpenMediaUri: (String) -> Unit,
     onSetWindowMaxBrightness: (Boolean) -> Unit
 ) {
     val cfg by viewModel.config.collectAsState()
@@ -104,7 +105,6 @@ fun BistaCinemaScreen(
     DisposableEffect(Unit) {
         onDispose {
             onSetWindowMaxBrightness(false)
-            viewModel.pauseCameraIfNotRecording()
         }
     }
 
@@ -113,17 +113,17 @@ fun BistaCinemaScreen(
             .fillMaxSize()
             .background(if (cfg.frontSoftboxOn && cfg.lens.isFront) Color.White else OledPitchBlack)
             .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         // 1) Top Cinema Telemetry Bar
         TopCinemaHeader(
             cfg = cfg,
-            tel = tel,
             onCycleMode = viewModel::cycleVideoMode,
             onCycleColor = viewModel::cycleColorMode,
             onCycleBitrate = viewModel::cycleBitrate,
             onCycleGimbal = viewModel::cycleGimbalMode,
             onSwitchToLab = {
-                viewModel.pauseCameraIfNotRecording()
+                viewModel.forceStopCamera()
                 onSwitchToLab()
             }
         )
@@ -162,15 +162,13 @@ fun BistaCinemaScreen(
             return@Column
         }
 
-        // 2) Live 120Hz Vulkan Viewfinder + GPU Waveform + Horizon Level + 3200nit Softbox
-        val softboxPadding = if (cfg.frontSoftboxOn && cfg.lens.isFront) 18.dp else 0.dp
+        // 2) Live Pure-Vulkan 120Hz Viewfinder + Non-Overlapping HUD + Horizon Level + Waveform
+        val softboxPadding = if (cfg.frontSoftboxOn && cfg.lens.isFront) 16.dp else 0.dp
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .padding(softboxPadding)
-                .clip(RoundedCornerShape(if (cfg.frontSoftboxOn && cfg.lens.isFront) 12.dp else 0.dp))
-                .background(OledPitchBlack)
                 .pointerInput(Unit) {
                     detectTapGestures { offset ->
                         val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -182,16 +180,18 @@ fun BistaCinemaScreen(
                 .pointerInput(Unit) {
                     detectTransformGestures { _, _, zoomChange, _ ->
                         if (abs(zoomChange - 1f) > 0.005f) {
-                            viewModel.setZoom(cfg.zoomFactor * zoomChange)
+                            viewModel.multiplyZoom(zoomChange)
                         }
                     }
                 }
         ) {
+            // Pure Vulkan Swapchain SurfaceView (no Compose .clip() over SurfaceView layer!)
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
                         isSoundEffectsEnabled = false
+                        holder.setFormat(PixelFormat.RGBA_8888)
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 viewModel.attachPreviewSurface(holder.surface)
@@ -207,9 +207,10 @@ fun BistaCinemaScreen(
                 }
             )
 
-            // Center Artificial Horizon Level Indicator (466Hz lsm6dsv IMU)
+            // Center Artificial Horizon Level Indicator (corrected for Portrait & Landscape display orientation!)
             HorizonLevelOverlay(
                 rollDeg = tel.horizonRollDeg,
+                displayRotationDeg = tel.displayRotationDeg,
                 gimbalMode = cfg.gimbalMode,
                 modifier = Modifier.fillMaxSize()
             )
@@ -231,123 +232,180 @@ fun BistaCinemaScreen(
                 }
             }
 
-            // Top-Left: REC / PRE-REC Live Badge + Live Silicon Telemetry
-            Column(
+            // Top Non-Overlapping Row: Left Telemetry + REC Badge | Right Audio VU Meter
+            Row(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                if (tel.isRecording) {
-                    val sec = tel.recordingElapsedMs / 1000L
-                    val mm = sec / 60L
-                    val ss = sec % 60L
-                    Box(
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (tel.isRecording) {
+                        val sec = tel.recordingElapsedMs / 1000L
+                        val mm = sec / 60L
+                        val ss = sec % 60L
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(CinemaRed.copy(alpha = 0.92f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "● REC %02d:%02d | %df%s".format(
+                                    mm, ss, tel.recordedFrames,
+                                    if (tel.screenOffFrames > 0) " (Off:${tel.screenOffFrames}f)" else ""
+                                ),
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    } else if (tel.isPreRecordArmed) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(AmberGold.copy(alpha = 0.92f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "⏱ PRE-REC %.1fs / 15s".format(tel.preRecordBufferedSec),
+                                color = Color.Black,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // Compact 2-line Silicon Telemetry Pill (NEVER overlaps Audio VU!)
+                    Column(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(CinemaRed.copy(alpha = 0.90f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = "● REC %02d:%02d | %df%s".format(
-                                mm, ss, tel.recordedFrames,
-                                if (tel.screenOffFrames > 0) " (Off:${tel.screenOffFrames}f)" else ""
+                            text = "%.1ffps • GPU %.2fms • IMU %.0fHz".format(
+                                tel.measuredFps, tel.gpuMs, tel.gyroHz
                             ),
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.Monospace
+                            color = NeonCyan,
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    }
-                } else if (tel.isPreRecordArmed) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(AmberGold.copy(alpha = 0.90f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
+                        val shutterLabel = formatShutter(tel.liveShutterNs)
+                        val oisTag = if (cfg.effectiveOisOn) "OIS:ON" else if (cfg.gimbalMode.forceOisOff) "OIS:LOCK" else "OIS:OFF"
                         Text(
-                            text = "⏱ PRE-REC %.1fs / 15s ARMED".format(tel.preRecordBufferedSec),
-                            color = Color.Black,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Black,
-                            fontFamily = FontFamily.Monospace
+                            text = "ISO %d • %s • %s • T%d".format(
+                                tel.liveIso, shutterLabel, oisTag, tel.thermalStatus
+                            ),
+                            color = Color(0xFFDDE7F5),
+                            fontSize = 9.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Live GPU / IMU / Sensor HUD Chip
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                ) {
-                    val shutterLabel = formatShutter(tel.liveShutterNs)
-                    val oisTag = if (cfg.effectiveOisOn) "OIS:ON" else if (cfg.gimbalMode.forceOisOff) "OIS:LOCK-OFF" else "OIS:OFF"
-                    Text(
-                        text = "%.1ffps | GPU %.2fms | IMU %.0fHz | ISO %d %s | %s | T%d".format(
-                            tel.measuredFps, tel.gpuMs, tel.gyroHz,
-                            tel.liveIso, shutterLabel, oisTag, tel.thermalStatus
-                        ),
-                        color = Color(0xFFDDE7F5),
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+                if (cfg.audioEnabled && !cfg.mode.isHighSpeedSession) {
+                    AudioVuBadge(db = tel.audioDb)
                 }
             }
 
-            // Top-Right: Stereo Audio VU Bar
-            if (cfg.audioEnabled && !cfg.mode.isHighSpeedSession) {
-                AudioVuBadge(
-                    db = tel.audioDb,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                )
-            }
-
-            // Bottom-Left: Live GPU 64x32 Luma Waveform Monitor
-            if (cfg.showWaveform) {
-                GpuWaveformOverlay(
-                    bins = waveform,
-                    clippedPct = tel.clippedPct,
-                    avgLuma = tel.avgLuma,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(10.dp)
-                        .width(156.dp)
-                        .height(74.dp)
-                )
-            }
-
-            // Bottom-Right: Live Status / Saved File / Error Pill
-            val noteText = tel.lastError ?: tel.statusBanner
-            if (noteText.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(
-                            if (tel.lastError != null) CinemaRed.copy(alpha = 0.85f)
-                            else Color.Black.copy(alpha = 0.65f)
-                        )
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = noteText,
-                        color = Color.White,
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontFamily = FontFamily.Monospace
+            // Bottom Non-Overlapping Row: Left GPU Waveform | Right Status / Saved Media Play / Error Pill
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                if (cfg.showWaveform) {
+                    GpuWaveformOverlay(
+                        bins = waveform,
+                        clippedPct = tel.clippedPct,
+                        avgLuma = tel.avgLuma,
+                        modifier = Modifier
+                            .width(152.dp)
+                            .height(72.dp)
                     )
+                } else {
+                    Spacer(Modifier.width(1.dp))
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // Clickable 1-tap Play / Gallery chip whenever a video or DNG was just saved!
+                    val savedLabel = tel.lastSavedMedia
+                    val savedUri = tel.lastSavedUri
+                    if (!savedLabel.isNullOrBlank() && !tel.isRecording) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFF0A3324).copy(alpha = 0.90f))
+                                .border(1.dp, NeonGreen, RoundedCornerShape(6.dp))
+                                .then(
+                                    if (!savedUri.isNullOrBlank()) {
+                                        Modifier.clickable { onOpenMediaUri(savedUri) }
+                                    } else Modifier
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (!savedUri.isNullOrBlank()) "✓ $savedLabel [開く]" else "✓ $savedLabel",
+                                color = NeonGreen,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+
+                    val errText = tel.lastError
+                    val noteText = errText ?: tel.statusBanner
+                    if (noteText.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    if (errText != null) CinemaRed.copy(alpha = 0.90f)
+                                    else Color.Black.copy(alpha = 0.68f)
+                                )
+                                .then(if (errText != null) Modifier.clickable { viewModel.clearError() } else Modifier)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (errText != null) "⚠ $errText (タップで閉じる)" else noteText,
+                                color = Color.White,
+                                fontSize = 9.5.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // 3) Quick Tools Ribbon (LUT / Peaking / Zebra / Waveform / Pre-Rec 15s / Screen-Off FGS / Softbox / Pro)
+        // 3) Quick Tools Ribbon
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -363,6 +421,7 @@ fun BistaCinemaScreen(
             ToolChip("WAVE", cfg.showWaveform, NeonGreen, viewModel::toggleWaveform)
             ToolChip("PRE-15s", cfg.preRecordEnabled, AmberGold, viewModel::togglePreRecord)
             ToolChip("SCR-OFF", cfg.screenOffRecordAllowed, NeonGreen, viewModel::toggleScreenOffRec)
+            ToolChip(if (cfg.audioEnabled) "MIC:ON" else "MIC:OFF", cfg.audioEnabled, NeonGreen, viewModel::toggleAudio)
             if (cfg.lens.isFront) {
                 ToolChip("3200nit", cfg.frontSoftboxOn, Color.White, viewModel::toggleFrontSoftbox)
             }
@@ -371,10 +430,11 @@ fun BistaCinemaScreen(
             }
         }
 
-        // 4) Collapsible Pro Manual Drawer (Exposure / Focus / WB & OIS / Mode Picker)
+        // 4) Collapsible Pro Manual Drawer
         if (proDrawerOpen) {
             ProManualDrawer(
                 cfg = cfg,
+                tel = tel,
                 activeTab = proTab,
                 onSelectTab = { proTab = it },
                 viewModel = viewModel
@@ -417,16 +477,15 @@ fun BistaCinemaScreen(
             )
         }
 
-        // 6) Cinema Transport Deck (Silent DNG Snap | REC / STOP | Gimbal / Mode)
+        // 6) Cinema Transport Deck (padded cleanly above navigation bar!)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(OledPitchBlack)
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .padding(horizontal = 18.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left: Zero-Sound Full-Res Adobe DNG Snap
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
                     modifier = Modifier
@@ -454,7 +513,6 @@ fun BistaCinemaScreen(
                 )
             }
 
-            // Center: Cinema REC / STOP Button (with Pre-Record Amber Ring)
             val outerBorderColor = when {
                 tel.isRecording -> CinemaRed
                 tel.isPreRecordArmed -> AmberGold
@@ -476,7 +534,6 @@ fun BistaCinemaScreen(
                 )
             }
 
-            // Right: Zoom readout + Quick Cinema Mode Cycle
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -507,7 +564,6 @@ fun BistaCinemaScreen(
 @Composable
 private fun TopCinemaHeader(
     cfg: CinemaConfig,
-    tel: CinemaTelemetry,
     onCycleMode: () -> Unit,
     onCycleColor: () -> Unit,
     onCycleBitrate: () -> Unit,
@@ -618,6 +674,7 @@ private fun LensPill(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 private fun ProManualDrawer(
     cfg: CinemaConfig,
+    tel: CinemaTelemetry,
     activeTab: Int,
     onSelectTab: (Int) -> Unit,
     viewModel: BistaCinemaViewModel
@@ -633,7 +690,7 @@ private fun ProManualDrawer(
             ToolChip("EXPOSURE", activeTab == 0, NeonCyan) { onSelectTab(0) }
             ToolChip("FOCUS", activeTab == 1, NeonCyan) { onSelectTab(1) }
             ToolChip("WB & OIS", activeTab == 2, NeonCyan) { onSelectTab(2) }
-            ToolChip("MODE", activeTab == 3, NeonCyan) { onSelectTab(3) }
+            ToolChip("MODE/DIAG", activeTab == 3, NeonCyan) { onSelectTab(3) }
         }
         Spacer(Modifier.height(8.dp))
 
@@ -642,26 +699,26 @@ private fun ProManualDrawer(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ToolChip(if (cfg.autoExposure) "AE: AUTO" else "AE: MANUAL", !cfg.autoExposure, AmberGold, viewModel::toggleAutoExposure)
                     Text(
-                        "ISO ${cfg.manualIso}  |  SS ${formatShutter(cfg.manualShutterNs)}  |  EV ${"%+.1f".format(cfg.evComp)}",
+                        "ISO ${cfg.manualIso} | SS ${formatShutter(cfg.manualShutterNs)} | EV ${"%+.1f".format(cfg.evComp)}",
                         color = Color.White,
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace
                     )
                 }
                 if (cfg.autoExposure) {
-                    Slider(
+                    BistaSlider(
                         value = cfg.evComp,
                         onValueChange = viewModel::setEvComp,
                         valueRange = -3f..3f,
-                        colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = NeonCyan)
+                        accent = NeonCyan
                     )
                 } else {
                     Text("ISO (純アナログ上限 2239)", color = MutedText, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    Slider(
+                    BistaSlider(
                         value = cfg.manualIso.toFloat(),
                         onValueChange = { viewModel.setManualIso(it.roundToInt()) },
                         valueRange = 50f..2239f,
-                        colors = SliderDefaults.colors(thumbColor = AmberGold, activeTrackColor = AmberGold)
+                        accent = AmberGold
                     )
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -688,27 +745,33 @@ private fun ProManualDrawer(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ToolChip(if (cfg.autoFocus) "AF: CONT" else "MF: LOCK", !cfg.autoFocus, NeonCyan, viewModel::toggleAutoFocus)
                     Text(
-                        "Focus Distance: %.2f diopters (0=∞, 10=Macro)".format(cfg.focusDiopters),
+                        "Focus: %.2f diopters (0=∞, 10=Macro)".format(cfg.focusDiopters),
                         color = Color.White,
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace
                     )
                 }
-                Slider(
+                BistaSlider(
                     value = cfg.focusDiopters,
                     onValueChange = viewModel::setFocusDiopters,
                     valueRange = 0f..10f,
-                    colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = NeonCyan)
+                    accent = NeonCyan
                 )
             }
             2 -> {
                 val kelvin = (5250 + (cfg.wbTemp * 2750)).roundToInt()
-                Text("WB Temp: ${kelvin}K  |  Tint: ${"%+.2f".format(cfg.wbTint)}", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                Slider(
+                Text("WB Temp: ${kelvin}K  |  Tint: ${"%+.2f".format(cfg.wbTint)}", color = Color.White, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace)
+                BistaSlider(
                     value = cfg.wbTemp,
                     onValueChange = viewModel::setWbTemp,
                     valueRange = -1f..1f,
-                    colors = SliderDefaults.colors(thumbColor = AmberGold, activeTrackColor = AmberGold)
+                    accent = AmberGold
+                )
+                BistaSlider(
+                    value = cfg.wbTint,
+                    onValueChange = viewModel::setWbTint,
+                    valueRange = -1f..1f,
+                    accent = NeonGreen
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ToolChip(
@@ -718,7 +781,7 @@ private fun ProManualDrawer(
                         onClick = viewModel::toggleOisRequested
                     )
                     Text(
-                        text = if (cfg.gimbalMode.forceOisOff) "HyperGimbal/360°ロック時はOIS自動OFF (実機Exp-11準拠)"
+                        text = if (cfg.gimbalMode.forceOisOff) "HyperGimbal/360°ロック時はOIS自動OFF (Exp-11準拠)"
                         else "OIS 光学手ぶれ補正トグル (IMX882)",
                         color = MutedText,
                         fontSize = 10.sp
@@ -743,6 +806,17 @@ private fun ProManualDrawer(
                         ToolChip("HG: ${g.label}", cfg.gimbalMode == g, NeonGreen) { viewModel.setGimbalMode(g) }
                     }
                 }
+                if (tel.engineDiag.isNotBlank() || tel.activeCodecName.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Engine: ${tel.engineDiag} | Codec: ${tel.activeCodecName.ifBlank { "Standby" }}",
+                        color = MutedText,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -765,7 +839,6 @@ private fun GpuWaveformOverlay(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
-            // Graticule lines: 25%, 50%, 75% IRE
             for (frac in listOf(0.25f, 0.5f, 0.75f)) {
                 drawLine(
                     color = Color.White.copy(alpha = 0.14f),
@@ -774,7 +847,6 @@ private fun GpuWaveformOverlay(
                     strokeWidth = 1f
                 )
             }
-            // Find max bin for dynamic phosphor brightness normalization
             var maxBin = 1
             for (v in bins) if (v > maxBin) maxBin = v
             val invMax = 1f / maxBin.toFloat()
@@ -810,30 +882,41 @@ private fun GpuWaveformOverlay(
 @Composable
 private fun HorizonLevelOverlay(
     rollDeg: Float,
+    displayRotationDeg: Int,
     gimbalMode: HyperGimbalMode,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
         val cx = size.width * 0.5f
         val cy = size.height * 0.5f
-        val barHalf = 46.dp.toPx()
-        // Distance to nearest 90° cardinal level (landscape or portrait)
-        val mod90 = ((rollDeg % 90f) + 90f) % 90f
+        val barHalf = 48.dp.toPx()
+
+        // Convert sensor-landscape roll (-90° in upright portrait) into screen-relative tilt (0° when level!)
+        val screenTiltDeg = if (gimbalMode == HyperGimbalMode.HORIZON_360) {
+            0f
+        } else {
+            var raw = rollDeg + (90f - displayRotationDeg.toFloat())
+            while (raw > 180f) raw -= 360f
+            while (raw < -180f) raw += 360f
+            raw
+        }
+
+        val mod90 = ((screenTiltDeg % 90f) + 90f) % 90f
         val distToLevel = minOf(mod90, 90f - mod90)
         val isLevel = distToLevel < 1.8f || gimbalMode == HyperGimbalMode.HORIZON_360
-        val color = if (isLevel) NeonGreen.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.40f)
+        val color = if (isLevel) NeonGreen.copy(alpha = 0.80f) else Color.White.copy(alpha = 0.45f)
 
-        val rad = Math.toRadians(rollDeg.toDouble()).toFloat()
+        val rad = Math.toRadians(screenTiltDeg.toDouble()).toFloat()
         val dx = cos(rad) * barHalf
         val dy = sin(rad) * barHalf
         drawLine(
             color = color,
             start = Offset(cx - dx, cy - dy),
             end = Offset(cx + dx, cy + dy),
-            strokeWidth = 1.6.dp.toPx(),
+            strokeWidth = 1.8.dp.toPx(),
             cap = StrokeCap.Round
         )
-        drawCircle(color = color, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(color = color, radius = 2.6.dp.toPx(), center = Offset(cx, cy))
     }
 }
 
@@ -843,7 +926,7 @@ private fun AudioVuBadge(db: Float, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(Color.Black.copy(alpha = 0.65f))
+            .background(Color.Black.copy(alpha = 0.68f))
             .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.End
     ) {
@@ -856,7 +939,7 @@ private fun AudioVuBadge(db: Float, modifier: Modifier = Modifier) {
         Spacer(Modifier.height(2.dp))
         Box(
             modifier = Modifier
-                .width(56.dp)
+                .width(54.dp)
                 .height(4.dp)
                 .clip(RoundedCornerShape(2.dp))
                 .background(Color(0xFF222834))
@@ -871,6 +954,22 @@ private fun AudioVuBadge(db: Float, modifier: Modifier = Modifier) {
     }
 }
 
+@Suppress("DEPRECATION")
+@Composable
+private fun BistaSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    valueRange: ClosedFloatingPointRange<Float>,
+    accent: Color
+) {
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        valueRange = valueRange,
+        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+    )
+}
+
 private fun formatShutter(ns: Long): String {
     if (ns <= 0L) return "AUTO"
     val sec = ns / 1_000_000_000.0
@@ -880,3 +979,4 @@ private fun formatShutter(ns: Long): String {
         "1/${(1.0 / sec).roundToInt().coerceAtLeast(1)}"
     }
 }
+

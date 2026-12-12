@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 /**
  * 15-second Pre-Record Time-Machine Ring Buffer (keyframe-aligned HEVC + AAC packets in RAM).
  * Verified POCO F7 Exp-13 budget: 5.27 GB available RAM (~971 MB recommended ceiling).
- * Caps memory safely at 320 MB while always preserving a valid leading IDR keyframe.
+ * Caps memory safely at 320 MB (including audio-only backlog!) while preserving a valid leading IDR.
  */
 class BistaPreRecordRingBuffer(
     private val maxDurationUs: Long = 15_000_000L,
@@ -37,16 +37,20 @@ class BistaPreRecordRingBuffer(
         totalBytes = 0L
     }
 
+    fun hasKeyFrame(): Boolean = synchronized(lock) {
+        videoQueue.any { it.isKeyFrame }
+    }
+
     fun pushVideo(buffer: ByteBuffer, info: MediaCodec.BufferInfo) = synchronized(lock) {
-        if (info.size <= 0) return
+        if (info.size <= 0 || info.offset < 0 || info.offset + info.size > buffer.capacity()) return
         val bytes = ByteArray(info.size)
         val prevPos = buffer.position()
         val prevLim = buffer.limit()
-        buffer.position(info.offset)
         buffer.limit(info.offset + info.size)
+        buffer.position(info.offset)
         buffer.get(bytes)
-        buffer.position(prevPos)
         buffer.limit(prevLim)
+        buffer.position(prevPos.coerceAtMost(prevLim))
 
         videoQueue.addLast(Packet(bytes, info.presentationTimeUs, info.flags))
         totalBytes += bytes.size
@@ -54,15 +58,15 @@ class BistaPreRecordRingBuffer(
     }
 
     fun pushAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo) = synchronized(lock) {
-        if (info.size <= 0) return
+        if (info.size <= 0 || info.offset < 0 || info.offset + info.size > buffer.capacity()) return
         val bytes = ByteArray(info.size)
         val prevPos = buffer.position()
         val prevLim = buffer.limit()
-        buffer.position(info.offset)
         buffer.limit(info.offset + info.size)
+        buffer.position(info.offset)
         buffer.get(bytes)
-        buffer.position(prevPos)
         buffer.limit(prevLim)
+        buffer.position(prevPos.coerceAtMost(prevLim))
 
         audioQueue.addLast(Packet(bytes, info.presentationTimeUs, info.flags))
         totalBytes += bytes.size
@@ -80,7 +84,6 @@ class BistaPreRecordRingBuffer(
      * produces a 100% clean, glitch-free MP4 from the pre-recorded window.
      */
     fun drainFromOldestKeyFrame(): DrainedWindow = synchronized(lock) {
-        // Drop any leading non-IDR packets
         while (videoQueue.isNotEmpty() && !videoQueue.first().isKeyFrame) {
             totalBytes -= videoQueue.removeFirst().data.size
         }
@@ -101,17 +104,23 @@ class BistaPreRecordRingBuffer(
     }
 
     private fun trimLocked() {
-        val latestVideoPts = videoQueue.lastOrNull()?.ptsUs ?: return
+        // Bound audio-only backlog if video frames haven't started arriving yet
+        if (videoQueue.isEmpty()) {
+            while (audioQueue.size > 1000 || totalBytes > maxBytes / 8L) {
+                if (audioQueue.isEmpty()) break
+                totalBytes -= audioQueue.removeFirst().data.size
+            }
+            return
+        }
+
+        val latestVideoPts = videoQueue.last().ptsUs
         val cutoffPts = latestVideoPts - maxDurationUs
 
-        // Drop whole GOPs from the head whenever we exceed time window or memory ceiling,
-        // keeping at least one leading IDR keyframe.
         while (videoQueue.size > 2) {
             val overTime = videoQueue.first().ptsUs < cutoffPts
             val overMem = totalBytes > maxBytes
             if (!overTime && !overMem) break
 
-            // Find the next keyframe after index 0
             var nextIdrIdx = -1
             for (i in 1 until videoQueue.size) {
                 if (videoQueue[i].isKeyFrame) {
@@ -119,7 +128,7 @@ class BistaPreRecordRingBuffer(
                     break
                 }
             }
-            if (nextIdrIdx <= 0) break // Only 1 GOP in buffer; keep it until next IDR arrives
+            if (nextIdrIdx <= 0) break
 
             repeat(nextIdrIdx) {
                 totalBytes -= videoQueue.removeFirst().data.size

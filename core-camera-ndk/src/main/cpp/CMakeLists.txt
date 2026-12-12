@@ -14,16 +14,16 @@ endif()
 set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GEN_DIR}")
 
-function(bista_compile_shader SHADER_NAME SYMBOL_NAME OUT_HDR_VAR)
-    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_NAME}.comp")
-    set(SPV "${GEN_DIR}/${SHADER_NAME}.spv")
-    set(HDR "${GEN_DIR}/${SHADER_NAME}_spv.h")
+function(bista_compile_shader SHADER_FILE SHADER_OUT_NAME SYMBOL_NAME OUT_HDR_VAR)
+    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_FILE}")
+    set(SPV "${GEN_DIR}/${SHADER_OUT_NAME}.spv")
+    set(HDR "${GEN_DIR}/${SHADER_OUT_NAME}_spv.h")
 
     add_custom_command(
         OUTPUT "${SPV}"
         COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SRC}" -o "${SPV}"
         DEPENDS "${SRC}"
-        COMMENT "Compiling ${SHADER_NAME}.comp to Vulkan 1.3 SPIR-V"
+        COMMENT "Compiling ${SHADER_FILE} to Vulkan 1.3 SPIR-V"
     )
 
     add_custom_command(
@@ -34,14 +34,16 @@ function(bista_compile_shader SHADER_NAME SYMBOL_NAME OUT_HDR_VAR)
             -DSYMBOL=${SYMBOL_NAME}
             -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
         DEPENDS "${SPV}" "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
-        COMMENT "Embedding SPIR-V bytecode into ${SHADER_NAME}_spv.h"
+        COMMENT "Embedding SPIR-V bytecode into ${SHADER_OUT_NAME}_spv.h"
     )
     set(${OUT_HDR_VAR} "${HDR}" PARENT_SCOPE)
 endfunction()
 
-bista_compile_shader("bista_isp_bench" "kBistaIspBenchSpv" SHADER_BENCH_HDR)
-bista_compile_shader("bista_isp_yuv"   "kBistaIspYuvSpv"   SHADER_YUV_HDR)
-bista_compile_shader("bista_isp_raw"   "kBistaIspRawSpv"   SHADER_RAW_HDR)
+bista_compile_shader("bista_isp_bench.comp" "bista_isp_bench"    "kBistaIspBenchSpv"    SHADER_BENCH_HDR)
+bista_compile_shader("bista_isp_yuv.comp"   "bista_isp_yuv"      "kBistaIspYuvSpv"      SHADER_YUV_HDR)
+bista_compile_shader("bista_isp_raw.comp"   "bista_isp_raw"      "kBistaIspRawSpv"      SHADER_RAW_HDR)
+bista_compile_shader("bista_present.vert"   "bista_present_vert" "kBistaPresentVertSpv" SHADER_PRES_VERT_HDR)
+bista_compile_shader("bista_present.frag"   "bista_present_frag" "kBistaPresentFragSpv" SHADER_PRES_FRAG_HDR)
 
 add_library(bista_native SHARED
     bista_jni.cpp
@@ -55,6 +57,8 @@ add_library(bista_native SHARED
     "${SHADER_BENCH_HDR}"
     "${SHADER_YUV_HDR}"
     "${SHADER_RAW_HDR}"
+    "${SHADER_PRES_VERT_HDR}"
+    "${SHADER_PRES_FRAG_HDR}"
 )
 
 target_include_directories(bista_native PRIVATE

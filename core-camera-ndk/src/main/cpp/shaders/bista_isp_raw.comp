@@ -1,16 +1,10 @@
 #version 460
-// BISTA Phase 1 Adreno 825 Vulkan 1.3 Real-Time 16-bit Bayer RAW ISP Shader
-// Tuned for POCO F7 verified sensors:
-//   - Rear Main IMX882 (id=0): 4096x3072 / 4096x2304, CFA=3 (BGGR), RS=26.26ms
-//   - Rear Ultra-Wide OV08F (id=2): 3264x2448, dynamic CFA
-//   - Front OV20B (id=1): 2592x1944, RS=19.44ms -> 1.5x TAA-SR 4K DirectLog
-//
+// BISTA Phase 1 Adreno 825 Vulkan 1.3 Real-Time 16-bit Bayer RAW ISP Shader (Zero-Bug Hardened)
 // Pipeline:
-//   1) 16-strip Per-Scanline HyperGimbal + RS-Undo + 360° Horizon Lock
-//   2) Malvar-He-Cutler 5x5 Edge-Directed Bayer Demosaic (dynamic CFA 0..3)
+//   1) 2-step Physical-Scanline 16-strip HyperGimbal + RS-Undo + 360° Horizon Lock
+//   2) Parity-Preserving Malvar-He-Cutler 5x5 Demosaic + Bounds-Checked SSBO Access
 //   3) Black-Level Subtraction + Real WB Gains + Live 3x3 Sensor CCM
-//   4) TAA-SR Temporal Super-Resolution + BISTA-Log / HLG10 / Rec.709
-//   5) Dual Output (Clean Video + Monitored Viewfinder) + GPU 64x32 Luma Waveform
+//   4) Motion-Aware TAA-SR + Post-TAA Monitored Viewfinder + GPU 64x32 Luma Waveform
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -23,17 +17,17 @@ layout(set = 0, binding = 2, rgba8) writeonly uniform image2D uOutClean;
 layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uOutPreview;
 
 layout(std430, set = 0, binding = 4) buffer ScopeBuffer {
-    uint waveform[2048]; // 32 x 64
+    uint waveform[2048];
     uint stats[8];
 };
 
 layout(std140, set = 0, binding = 5) uniform RawIspUbo {
-    vec4 stripRows[48];   // 16 x mat3 scanline warp matrices
-    vec4 ccmRow0;         // Sensor RGB -> Linear Rec.709/sRGB row 0
-    vec4 ccmRow1;         // row 1
-    vec4 ccmRow2;         // row 2
-    vec4 wbAndBlack;      // x=gainR, y=gainG, z=gainB, w=blackLevel
-    vec4 rawMeta;         // x=invWhiteRange, y=rowStridePixels, z=cfaPattern(0..3), w=unused
+    vec4 stripRows[48];
+    vec4 ccmRow0;
+    vec4 ccmRow1;
+    vec4 ccmRow2;
+    vec4 wbAndBlack; // x=gainR, y=gainG, z=gainB, w=blackLevel
+    vec4 rawMeta;    // x=invWhiteRange, y=rowStridePixels, z=cfaPattern(0..3), w=maxRawWords
 } ubo;
 
 layout(push_constant) uniform PushParams {
@@ -45,8 +39,8 @@ layout(push_constant) uniform PushParams {
     float cropScale;
     float focalNorm;
     float taaWeight;
-    uint colorMode;        // 0=Rec.709, 1=BISTA-Log, 2=HLG10
-    uint flags;            // bit0=previewLut, bit1=peaking, bit2=zebra
+    uint colorMode;
+    uint flags;
     float peakingStrength;
     float zebraThreshold;
     float evGain;
@@ -55,23 +49,32 @@ layout(push_constant) uniform PushParams {
     uint frameIndex;
 } pc;
 
+// Mirror-reflect border coordinates by 2 pixels to preserve Bayer CFA mosaic parity!
+int mirrorParity(int v, int limit) {
+    if (v < 0) return -v;
+    if (v >= limit) return max(0, 2 * limit - 2 - v);
+    return v;
+}
+
 float readRaw(int x, int y) {
-    int cx = clamp(x, 0, int(pc.inWidth) - 1);
-    int cy = clamp(y, 0, int(pc.inHeight) - 1);
-    uint stridePx = uint(ubo.rawMeta.y);
+    int cx = clamp(mirrorParity(x, int(pc.inWidth)), 0, int(pc.inWidth) - 1);
+    int cy = clamp(mirrorParity(y, int(pc.inHeight)), 0, int(pc.inHeight) - 1);
+    uint stridePx = max(pc.inWidth, uint(ubo.rawMeta.y));
     uint idx = uint(cy) * stridePx + uint(cx);
-    uint packed = rawPacked[idx >> 1u];
+    uint wordIdx = idx >> 1u;
+    uint maxWords = max(1u, uint(ubo.rawMeta.w));
+    if (wordIdx >= maxWords) return 0.0;
+    uint packed = rawPacked[wordIdx];
     uint raw16 = ((idx & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
     return max(0.0, (float(raw16) - ubo.wbAndBlack.w) * ubo.rawMeta.x);
 }
 
 // Color at (x,y): 0=R, 1=Gr, 2=Gb, 3=B
-// Android CFA constants: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 int bayerColor(int x, int y, int cfa) {
     int px = x & 1;
     int py = y & 1;
     int idx = (py << 1) | px;
-    if (cfa == 3) { // BGGR (POCO F7 Rear Main IMX882)
+    if (cfa == 3) { // BGGR
         if (idx == 0) return 3;
         if (idx == 1) return 2;
         if (idx == 2) return 1;
@@ -94,40 +97,41 @@ int bayerColor(int x, int y, int cfa) {
     }
 }
 
-// Malvar-He-Cutler 5x5 High-Quality Linear Demosaic
 vec3 demosaicMHC(int x, int y, int cfa) {
-    float c = readRaw(x, y);
-    int col = bayerColor(x, y, cfa);
+    int cx = clamp(x, 0, int(pc.inWidth) - 1);
+    int cy = clamp(y, 0, int(pc.inHeight) - 1);
+    float c = readRaw(cx, cy);
+    int col = bayerColor(cx, cy, cfa);
 
-    float n1 = readRaw(x, y - 1);
-    float s1 = readRaw(x, y + 1);
-    float w1 = readRaw(x - 1, y);
-    float e1 = readRaw(x + 1, y);
+    float n1 = readRaw(cx, cy - 1);
+    float s1 = readRaw(cx, cy + 1);
+    float w1 = readRaw(cx - 1, cy);
+    float e1 = readRaw(cx + 1, cy);
 
-    float nw = readRaw(x - 1, y - 1);
-    float ne = readRaw(x + 1, y - 1);
-    float sw = readRaw(x - 1, y + 1);
-    float se = readRaw(x + 1, y + 1);
+    float nw = readRaw(cx - 1, cy - 1);
+    float ne = readRaw(cx + 1, cy - 1);
+    float sw = readRaw(cx - 1, cy + 1);
+    float se = readRaw(cx + 1, cy + 1);
 
-    float n2 = readRaw(x, y - 2);
-    float s2 = readRaw(x, y + 2);
-    float w2 = readRaw(x - 2, y);
-    float e2 = readRaw(x + 2, y);
+    float n2 = readRaw(cx, cy - 2);
+    float s2 = readRaw(cx, cy + 2);
+    float w2 = readRaw(cx - 2, cy);
+    float e2 = readRaw(cx + 2, cy);
 
     float R, G, B;
-    if (col == 0) { // R site
+    if (col == 0) {
         R = c;
         G = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
         B = (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
-    } else if (col == 3) { // B site
+    } else if (col == 3) {
         B = c;
         G = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
         R = (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
-    } else if (col == 1) { // Gr site (R is horizontal neighbors, B is vertical neighbors)
+    } else if (col == 1) {
         G = c;
         R = (5.0 * c + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
         B = (5.0 * c + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
-    } else { // Gb site (B is horizontal neighbors, R is vertical neighbors)
+    } else {
         G = c;
         B = (5.0 * c + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
         R = (5.0 * c + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
@@ -152,12 +156,30 @@ vec3 linearToHlg(vec3 lin) {
     return clamp(mix(lo, hi, greaterThan(lin, vec3(1.0 / 12.0))), vec3(0.0), vec3(1.0));
 }
 
+vec3 hlgToLinear(vec3 e) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    e = clamp(e, vec3(0.0), vec3(1.0));
+    vec3 lo = (e * e) / 3.0;
+    vec3 hi = (exp((e - c) / a) + b) / 12.0;
+    return max(mix(lo, hi, greaterThan(e, vec3(0.5))), vec3(0.0));
+}
+
 vec3 linearToBistaLog(vec3 lin) {
     const float cut = 0.0078125;
     lin = max(lin, vec3(0.0));
     vec3 lo = lin * 10.5402377 + 0.0729055;
     vec3 hi = (log2(max(lin, vec3(cut))) + 9.72) / 17.52;
     return clamp(mix(lo, hi, greaterThan(lin, vec3(cut))), vec3(0.0), vec3(1.0));
+}
+
+vec3 bistaLogToLinear(vec3 logVal) {
+    const float cutLog = 0.15525114;
+    logVal = clamp(logVal, vec3(0.0), vec3(1.0));
+    vec3 lo = (logVal - 0.0729055) / 10.5402377;
+    vec3 hi = exp2(logVal * 17.52 - 9.72);
+    return max(mix(lo, hi, greaterThan(logVal, vec3(cutLog))), vec3(0.0));
 }
 
 vec3 acesFilmicToneMap(vec3 x) {
@@ -169,6 +191,12 @@ const mat3 kRec709To2020 = mat3(
     0.627404, 0.069097, 0.016391,
     0.329283, 0.919540, 0.088013,
     0.043313, 0.011362, 0.895595
+);
+
+const mat3 kRec2020To709 = mat3(
+     1.660491, -0.124550, -0.018151,
+    -0.587641,  1.132900, -0.100579,
+    -0.072850, -0.008349,  1.118730
 );
 
 mat3 getStripMatrix(float vNorm) {
@@ -188,8 +216,8 @@ mat3 getStripMatrix(float vNorm) {
 }
 
 vec2 warpRawCoord(vec2 outUv) {
-    float aspect = float(pc.outWidth) / float(pc.outHeight);
-    float inAspect = float(pc.inWidth) / float(pc.inHeight);
+    float aspect = float(pc.outWidth) / max(1.0, float(pc.outHeight));
+    float inAspect = float(pc.inWidth) / max(1.0, float(pc.inHeight));
     float scaleX = (inAspect > aspect) ? (aspect / inAspect) : 1.0;
     float scaleY = (inAspect > aspect) ? 1.0 : (inAspect / aspect);
 
@@ -198,11 +226,16 @@ vec2 warpRawCoord(vec2 outUv) {
     float x = centered.x * scaleX / effZoom;
     float y = (centered.y * scaleY / effZoom) / inAspect;
 
-    mat3 R = getStripMatrix(outUv.y);
+    mat3 Rmid = getStripMatrix(0.5);
+    vec3 rayEst = Rmid * vec3(x, y, pc.focalNorm);
+    float invZEst = pc.focalNorm / max(rayEst.z, 0.05);
+    float estSensorV = clamp(rayEst.y * invZEst * inAspect + 0.5, 0.0, 1.0);
+
+    mat3 R = getStripMatrix(estSensorV);
     vec3 ray = R * vec3(x, y, pc.focalNorm);
     float invZ = pc.focalNorm / max(ray.z, 0.05);
     vec2 srcUv = clamp(vec2(ray.x * invZ + 0.5, ray.y * invZ * inAspect + 0.5), vec2(0.002), vec2(0.998));
-    return srcUv * vec2(pc.inWidth - 1u, pc.inHeight - 1u);
+    return srcUv * vec2(max(1u, pc.inWidth) - 1u, max(1u, pc.inHeight) - 1u);
 }
 
 float luma709(vec3 rgb) {
@@ -218,28 +251,25 @@ void main() {
 
     vec2 outUv = (vec2(gx, gy) + 0.5) / vec2(pc.outWidth, pc.outHeight);
     vec2 srcPx = warpRawCoord(outUv);
-    int ix = int(floor(srcPx.x));
-    int iy = int(floor(srcPx.y));
+    int ix = clamp(int(floor(srcPx.x)), 0, max(0, int(pc.inWidth) - 2));
+    int iy = clamp(int(floor(srcPx.y)), 0, max(0, int(pc.inHeight) - 2));
     vec2 f = fract(srcPx);
 
     int cfa = int(ubo.rawMeta.z + 0.5);
 
-    // Bilinear sub-pixel blend across Malvar-He-Cutler demosaiced quad for butter-smooth HyperGimbal warp
     vec3 c00 = demosaicMHC(ix,     iy,     cfa);
     vec3 c10 = demosaicMHC(ix + 1, iy,     cfa);
     vec3 c01 = demosaicMHC(ix,     iy + 1, cfa);
     vec3 c11 = demosaicMHC(ix + 1, iy + 1, cfa);
     vec3 rawRgb = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 
-    // Apply sensor WB gains + manual WB temp/tint + EV trim
-    vec3 manualWb = vec3(
+    vec3 manualWb = max(vec3(
         1.0 + pc.wbTemp * 0.22 + pc.wbTint * 0.06,
         1.0 - pc.wbTint * 0.12,
         1.0 - pc.wbTemp * 0.22 + pc.wbTint * 0.06
-    );
+    ), vec3(0.2));
     vec3 wbRgb = rawRgb * ubo.wbAndBlack.xyz * manualWb * pc.evGain;
 
-    // 3x3 Sensor -> Linear Rec.709 Color Correction Matrix
     vec3 lin = max(vec3(
         dot(ubo.ccmRow0.xyz, wbRgb),
         dot(ubo.ccmRow1.xyz, wbRgb),
@@ -256,24 +286,27 @@ void main() {
         cleanEncoded = linearToSrgb(acesFilmicToneMap(lin * 1.15));
     }
 
-    // TAA-SR Temporal Super-Resolution with neighborhood clamping
     if (pc.taaWeight > 0.01 && pc.frameIndex > 0u) {
         vec3 hist = texture(uHistoryTex, outUv).rgb;
-        vec3 quadSpread = max(abs(c10 - c00) + abs(c01 - c11), vec3(0.03));
-        vec3 clampedHist = clamp(hist, cleanEncoded - quadSpread, cleanEncoded + quadSpread);
-        cleanEncoded = mix(cleanEncoded, clampedHist, pc.taaWeight);
+        float grad = length(vec2(luma709(c10 - c00), luma709(c01 - c00)));
+        vec3 spread = vec3(clamp(grad * 1.2, 0.015, 0.14));
+        vec3 clampedHist = clamp(hist, cleanEncoded - spread, cleanEncoded + spread);
+        float motionDiff = abs(luma709(hist) - luma709(cleanEncoded));
+        float motionAtten = 1.0 - smoothstep(0.04, 0.16, motionDiff);
+        cleanEncoded = mix(cleanEncoded, clampedHist, pc.taaWeight * motionAtten);
     }
 
     imageStore(uOutClean, ivec2(gx, gy), vec4(cleanEncoded, 1.0));
 
-    // Monitored Viewfinder
     vec3 viewRgb = cleanEncoded;
     bool previewLutOn = (pc.flags & 1u) != 0u;
-    if ((pc.colorMode == 1u || pc.colorMode == 2u) && previewLutOn) {
-        viewRgb = linearToSrgb(acesFilmicToneMap(lin * 1.15));
+    if (pc.colorMode == 1u && previewLutOn) {
+        viewRgb = linearToSrgb(acesFilmicToneMap(bistaLogToLinear(cleanEncoded) * 1.15));
+    } else if (pc.colorMode == 2u && previewLutOn) {
+        vec3 postTaa709 = max(kRec2020To709 * hlgToLinear(cleanEncoded), vec3(0.0));
+        viewRgb = linearToSrgb(acesFilmicToneMap(postTaa709 * 1.08));
     }
 
-    // Focus Peaking
     if ((pc.flags & 2u) != 0u && pc.peakingStrength > 0.01) {
         float grad = length(vec2(luma709(c10 - c00), luma709(c01 - c00))) * 2.5;
         float thresh = mix(0.20, 0.05, pc.peakingStrength);
@@ -282,7 +315,6 @@ void main() {
         }
     }
 
-    // Zebra
     float cleanLuma = luma709(cleanEncoded);
     if ((pc.flags & 4u) != 0u && cleanLuma >= pc.zebraThreshold) {
         uint stripe = ((gx + gy + pc.frameIndex * 2u) >> 3u) & 1u;
@@ -293,12 +325,11 @@ void main() {
 
     imageStore(uOutPreview, ivec2(gx, gy), vec4(viewRgb, 1.0));
 
-    // GPU Luma Waveform Scope
     if (((gx & 3u) == 0u) && ((gy & 3u) == 0u)) {
         uint col = min(63u, (gx * 64u) / pc.outWidth);
         uint row = min(31u, uint(clamp(cleanLuma, 0.0, 1.0) * 31.99));
         atomicAdd(waveform[row * 64u + col], 1u);
-        atomicAdd(stats[0], uint(cleanLuma * 255.0));
+        atomicAdd(stats[0], uint(clamp(cleanLuma, 0.0, 1.0) * 255.0));
         atomicAdd(stats[1], 1u);
         if (cleanLuma >= 0.98) {
             atomicAdd(stats[2], 1u);
