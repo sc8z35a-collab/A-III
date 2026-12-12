@@ -3,12 +3,14 @@
 #include "bista_isp_yuv_spv.h"
 
 #include <android/log.h>
+#include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #define ENG_TAG "BISTA_VK_ENGINE"
@@ -18,6 +20,9 @@
 namespace bista {
 
 namespace {
+
+std::mutex gDiagMu;
+std::string gDiagPath;
 
 struct alignas(16) IspPushConstants {
     uint32_t outWidth;
@@ -57,11 +62,38 @@ pid_t getCurrentTid() {
 
 } // namespace
 
-BistaVulkanEngine::BistaVulkanEngine(int32_t outW, int32_t outH, int32_t previewW, int32_t previewH)
+void BistaVulkanEngine::setDiagnosticPath(const std::string& path) {
+    std::lock_guard<std::mutex> lock(gDiagMu);
+    gDiagPath = path;
+}
+
+void BistaVulkanEngine::writeBreadcrumb(const char* stage) {
+    if (!stage) return;
+    ENG_LOGI("STAGE: %s", stage);
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lock(gDiagMu);
+        path = gDiagPath;
+    }
+    if (path.empty()) return;
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        (void)write(fd, stage, std::strlen(stage));
+        (void)fsync(fd);
+        close(fd);
+    }
+}
+
+std::string BistaVulkanEngine::lastError() const {
+    std::lock_guard<std::mutex> lock(errMu_);
+    return lastError_;
+}
+
+BistaVulkanEngine::BistaVulkanEngine(int32_t outW, int32_t outH, int32_t /*previewW*/, int32_t /*previewH*/)
     : outW_(std::max(320, outW)),
       outH_(std::max(240, outH)),
-      previewW_(std::max(320, previewW)),
-      previewH_(std::max(240, previewH)) {}
+      previewW_(std::max(320, outW)),
+      previewH_(std::max(240, outH)) {}
 
 BistaVulkanEngine::~BistaVulkanEngine() {
     shutdown();
@@ -74,14 +106,26 @@ bool BistaVulkanEngine::start() {
 
     bool ok = false;
     runOnGpuThreadSync([&]() {
+        writeBreadcrumb("1:init_vulkan");
         ok = initVulkanOnThread();
-        if (ok) ok = createWorkingTargetsOnThread();
-        if (ok) ok = createRawPipelineOnThread();
-        if (ok) ok = presenter_.init();
         if (ok) {
+            writeBreadcrumb("2:create_targets");
+            ok = createWorkingTargetsOnThread();
+        }
+        if (ok) {
+            writeBreadcrumb("3:create_raw_pipe");
+            ok = createRawPipelineOnThread();
+        }
+        if (ok) {
+            writeBreadcrumb("4:init_egl");
+            ok = presenter_.init();
+        }
+        if (ok) {
+            writeBreadcrumb("5:bind_output_ahbs");
             ok = presenter_.bindOutputAhbs(cleanOutAhb_, outW_, outH_, previewOutAhb_, previewW_, previewH_);
         }
         if (ok) {
+            writeBreadcrumb("6:init_adpf_and_gimbal");
             APerformanceHintManager* hm = APerformanceHint_getManager();
             if (hm) {
                 int32_t tid = static_cast<int32_t>(getCurrentTid());
@@ -89,14 +133,24 @@ bool BistaVulkanEngine::start() {
             }
             gimbal_.start();
             initialized_ = true;
-            ENG_LOGI("BistaVulkanEngine started: out=%dx%d preview=%dx%d GPU=%s",
-                     outW_, outH_, previewW_, previewH_, devProps_.deviceName);
+            writeBreadcrumb("7:engine_ready");
+            ENG_LOGI("BistaVulkanEngine started: out=%dx%d GPU=%s",
+                     outW_, outH_, devProps_.deviceName);
         } else {
             ENG_LOGE("BistaVulkanEngine initialization failed");
+            writeBreadcrumb("ERR:engine_init_failed");
             presenter_.shutdown();
             destroyVulkanOnThread();
         }
     });
+    if (!ok) {
+        {
+            std::lock_guard<std::mutex> lock(qMu_);
+            stopThread_.store(true);
+        }
+        qCv_.notify_all();
+        if (gpuThread_.joinable()) gpuThread_.join();
+    }
     return ok;
 }
 
@@ -914,6 +968,8 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     AHardwareBuffer* ahb, int64_t tsNs, int64_t skewNs, int64_t expNs) {
     FrameTelemetryOut tel{};
     auto workStart = std::chrono::steady_clock::now();
+    const bool trace = (frameCounter_ < 3);
+    if (trace) writeBreadcrumb("10:yuv_describe");
 
     AHardwareBuffer_Desc desc{};
     AHardwareBuffer_describe(ahb, &desc);
@@ -921,6 +977,7 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     const int32_t inH = static_cast<int32_t>(desc.height);
     if (inW <= 0 || inH <= 0) return tel;
 
+    if (trace) writeBreadcrumb("11:yuv_get_ahb_props");
     VkAndroidHardwareBufferFormatPropertiesANDROID fmtProps{};
     fmtProps.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID;
     VkAndroidHardwareBufferPropertiesANDROID ahbProps{};
@@ -928,9 +985,11 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     ahbProps.pNext = &fmtProps;
     if (pfnGetAhbProps_(device_, ahb, &ahbProps) != VK_SUCCESS) return tel;
 
+    if (trace) writeBreadcrumb("12:yuv_get_pipeline");
     CachedYuvPipeline* pipe = getOrCreateYuvPipeline(fmtProps);
     if (!pipe) return tel;
 
+    if (trace) writeBreadcrumb("13:yuv_import_ahb");
     CachedCameraAhb* camEntry = getOrImportCameraAhb(ahb, inW, inH, ahbProps, fmtProps, pipe);
     if (!camEntry) return tel;
 
@@ -950,6 +1009,7 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     auto* ubo = static_cast<UnifiedIspUbo*>(uboMapped_);
     std::memcpy(ubo->stripRows, gRes.stripRows, sizeof(gRes.stripRows));
 
+    if (trace) writeBreadcrumb("14:yuv_update_desc");
     updateYuvDescriptorSet(camEntry, ping_);
 
     IspPushConstants pc{};
@@ -972,6 +1032,7 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     pc.wbTint = std::clamp(p.wbTint, -1.0f, 1.0f);
     pc.frameIndex = static_cast<uint32_t>(frameCounter_);
 
+    if (trace) writeBreadcrumb("15:yuv_record_cmd");
     vkResetCommandBuffer(cmdBuf_, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -1016,7 +1077,7 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     vkCmdPushConstants(cmdBuf_, pipe->pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmdBuf_, (static_cast<uint32_t>(outW_) + 15u) / 16u, (static_cast<uint32_t>(outH_) + 15u) / 16u, 1);
 
-    // Copy cleanWorkImg_[ping_] -> cleanOutAhbImg_ (if encoder active) and blit previewWorkImg_ -> previewOutAhbImg_ (if preview active)
+    // Copy cleanWorkImg_[ping_] -> cleanOutAhbImg_ and previewWorkImg_ -> previewOutAhbImg_ via vkCmdCopyImage (zero blit hazard!)
     recordImageBarrier(cmdBuf_, cleanWorkImg_[ping_],
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1048,15 +1109,12 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            0, VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[0] = {0, 0, 0};
-        blit.srcOffsets[1] = {outW_, outH_, 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[0] = {0, 0, 0};
-        blit.dstOffsets[1] = {previewW_, previewH_, 1};
-        vkCmdBlitImage(cmdBuf_, previewWorkImg_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       previewOutAhbImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        VkImageCopy cp{};
+        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.extent = {static_cast<uint32_t>(outW_), static_cast<uint32_t>(outH_), 1};
+        vkCmdCopyImage(cmdBuf_, previewWorkImg_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       previewOutAhbImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
         recordImageBarrier(cmdBuf_, previewOutAhbImg_,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,
@@ -1074,6 +1132,7 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     }
     vkEndCommandBuffer(cmdBuf_);
 
+    if (trace) writeBreadcrumb("16:yuv_submit_wait");
     vkResetFences(device_, 1, &fence_);
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1107,12 +1166,14 @@ FrameTelemetryOut BistaVulkanEngine::processYuvOnThread(
     }
 
     // Present zero-copy AHB textures via EGL (Encoder with exact hardware PTS + Viewfinder)
+    if (trace) writeBreadcrumb("17:yuv_egl_present");
     if (presenter_.hasEncoderSurface()) {
         presenter_.presentEncoder(tsNs);
     }
     if (presenter_.hasPreviewSurface()) {
         presenter_.presentPreview();
     }
+    if (trace) writeBreadcrumb("18:yuv_frame_ok");
 
     historyPrimed_ = true;
     ping_ ^= 1u;
@@ -1254,15 +1315,12 @@ FrameTelemetryOut BistaVulkanEngine::processRaw16OnThread(
                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            0, VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[0] = {0, 0, 0};
-        blit.srcOffsets[1] = {outW_, outH_, 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[0] = {0, 0, 0};
-        blit.dstOffsets[1] = {previewW_, previewH_, 1};
-        vkCmdBlitImage(cmdBuf_, previewWorkImg_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       previewOutAhbImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        VkImageCopy cp{};
+        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.extent = {static_cast<uint32_t>(outW_), static_cast<uint32_t>(outH_), 1};
+        vkCmdCopyImage(cmdBuf_, previewWorkImg_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       previewOutAhbImg_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
         recordImageBarrier(cmdBuf_, previewOutAhbImg_,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT,

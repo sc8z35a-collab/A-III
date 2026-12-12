@@ -158,6 +158,14 @@ Java_com_bista_camera_ndk_BistaNativeBridge_runImuRateBenchmark(
 
 // ===== Phase 1 Live Vulkan 1.3 + HyperGimbal + Zero-Copy EGL Engine =====
 
+JNIEXPORT void JNICALL
+Java_com_bista_camera_ndk_BistaNativeBridge_engineSetDiagnosticPath(
+    JNIEnv* env,
+    jobject,
+    jstring path) {
+    bista::BistaVulkanEngine::setDiagnosticPath(fromJString(env, path));
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_bista_camera_ndk_BistaNativeBridge_engineCreate(
     JNIEnv*,

@@ -121,6 +121,8 @@ class BistaCinemaController private constructor(private val appContext: Context)
     @Volatile private var activeWhiteLevel: Float = 1023f
     @Volatile private var activeInputIsHlg: Boolean = false
     @Volatile private var isHighSpeedActive: Boolean = false
+    @Volatile private var isOpeningCamera: Boolean = false
+    @Volatile private var openGeneration: Long = 0L
 
     private val metaLock = Any()
     private val metaRing = LinkedHashMap<Long, FrameMeta>(32, 0.75f, false)
@@ -137,15 +139,27 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
     private var currentActiveAfRegion: MeteringRectangle? = null
 
+    fun setNativeDiagnosticPath(path: String) {
+        try {
+            BistaNativeBridge.engineSetDiagnosticPath(path)
+        } catch (t: Throwable) {
+            Log.e(TAG, "engineSetDiagnosticPath failed: ${t.message}")
+        }
+    }
+
     fun copyLatestWaveform(outBins2048: IntArray): Boolean {
         val h = engineHandle
         if (h == 0L) return false
-        return BistaNativeBridge.engineCopyWaveformScope(h, outBins2048)
+        return try {
+            BistaNativeBridge.engineCopyWaveformScope(h, outBins2048)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun startCamera() {
         camHandler.post {
-            if (cameraDevice != null) {
+            if (cameraDevice != null || isOpeningCamera) {
                 pushEngineParamsLocked()
                 return@post
             }
@@ -172,6 +186,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
     fun attachPreviewSurface(surface: Surface) {
         camHandler.post {
+            if (!surface.isValid) return@post
             previewSurface = surface
             val h = engineHandle
             if (h != 0L) {
@@ -430,12 +445,16 @@ class BistaCinemaController private constructor(private val appContext: Context)
             return
         }
         if (engineHandle != 0L) {
-            BistaNativeBridge.engineDestroy(engineHandle)
+            try { BistaNativeBridge.engineDestroy(engineHandle) } catch (_: Throwable) {}
             engineHandle = 0L
         }
-        val prevW = 1280
-        val prevH = 720
-        val h = BistaNativeBridge.engineCreate(outW, outH, prevW, prevH)
+        val h = try {
+            BistaNativeBridge.engineCreate(outW, outH, outW, outH)
+        } catch (t: Throwable) {
+            Log.e(TAG, "engineCreate threw: ${t.message}", t)
+            _telemetry.update { it.copy(lastError = "Vulkan engine error: ${t.message}") }
+            return
+        }
         if (h == 0L) {
             _telemetry.update { it.copy(lastError = "Failed to initialize Adreno 825 Vulkan 1.3 Engine") }
             return
@@ -443,69 +462,83 @@ class BistaCinemaController private constructor(private val appContext: Context)
         engineHandle = h
         engineOutW = outW
         engineOutH = outH
-        previewSurface?.let { surf ->
-            BistaNativeBridge.engineSetPreviewSurface(h, surf, activeSensorOrientation, _config.value.lens.isFront)
-        }
     }
 
     private fun openActiveCameraLocked(allowHlgRetry: Boolean, allowUwFallback: Boolean) {
-        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            _telemetry.update { it.copy(lastError = "Missing CAMERA permission") }
-            return
-        }
-
-        val cfg = _config.value
-        val requestedId = if (!allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X) "3" else cfg.lens.cameraId
-        logicalWideZoomRatio = 1.0f
-
-        val cc = try {
-            cameraManager.getCameraCharacteristics(requestedId)
-        } catch (e: Exception) {
-            if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X) {
-                openActiveCameraLocked(allowHlgRetry, allowUwFallback = false)
+        try {
+            if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                isOpeningCamera = false
+                _telemetry.update { it.copy(lastError = "Missing CAMERA permission") }
                 return
             }
-            _telemetry.update { it.copy(lastError = "Camera $requestedId unavailable: ${e.message}") }
-            return
-        }
 
-        actualCameraId = requestedId
-        activeCharacteristics = cc
-        activeSensorOrientation = cc.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (cfg.lens.isFront) 270 else 90
-        activeCfaPattern = cc.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: cfg.lens.defaultCfa
-        activeWhiteLevel = (cc.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
-        val bl = cc.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-        activeBlackLevel = if (bl != null) bl.getOffsetForIndex(0, 0).toFloat() else 64f
+            isOpeningCamera = true
+            val myGen = ++openGeneration
+            val cfg = _config.value
+            val requestedId = if (!allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X) "3" else cfg.lens.cameraId
+            logicalWideZoomRatio = 1.0f
 
-        if (requestedId == "3" && cfg.lens == BistaLens.ULTRAWIDE_06X) {
-            val zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            logicalWideZoomRatio = (zRange?.lower ?: 0.6f).coerceIn(0.5f, 1.0f)
-        }
+            val cc = try {
+                cameraManager.getCameraCharacteristics(requestedId)
+            } catch (e: Exception) {
+                if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X) {
+                    openActiveCameraLocked(allowHlgRetry, allowUwFallback = false)
+                    return
+                }
+                isOpeningCamera = false
+                _telemetry.update { it.copy(lastError = "Camera $requestedId unavailable: ${e.message}") }
+                return
+            }
 
-        ensureVulkanEngineLocked(cfg.mode.outWidth, cfg.mode.outHeight)
-        if (engineHandle == 0L) return
+            actualCameraId = requestedId
+            activeCharacteristics = cc
+            activeSensorOrientation = cc.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (cfg.lens.isFront) 270 else 90
+            activeCfaPattern = cc.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: cfg.lens.defaultCfa
+            activeWhiteLevel = (cc.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
+            val bl = cc.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+            activeBlackLevel = if (bl != null) bl.getOffsetForIndex(0, 0).toFloat() else 64f
 
-        previewSurface?.let { surf ->
-            BistaNativeBridge.engineSetPreviewSurface(engineHandle, surf, activeSensorOrientation, cfg.lens.isFront)
-        }
-        BistaNativeBridge.engineResetStabilizer(engineHandle)
-        pushEngineParamsLocked()
+            if (requestedId == "3" && cfg.lens == BistaLens.ULTRAWIDE_06X) {
+                val zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                logicalWideZoomRatio = (zRange?.lower ?: 0.6f).coerceIn(0.5f, 1.0f)
+            }
 
-        try {
+            ensureVulkanEngineLocked(cfg.mode.outWidth, cfg.mode.outHeight)
+            if (engineHandle == 0L) {
+                isOpeningCamera = false
+                return
+            }
+
+            previewSurface?.takeIf { it.isValid }?.let { surf ->
+                BistaNativeBridge.engineSetPreviewSurface(engineHandle, surf, activeSensorOrientation, cfg.lens.isFront)
+            }
+            BistaNativeBridge.engineResetStabilizer(engineHandle)
+            pushEngineParamsLocked()
+
             cameraManager.openCamera(requestedId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (myGen != openGeneration) {
+                        try { camera.close() } catch (_: Throwable) {}
+                        return
+                    }
+                    isOpeningCamera = false
                     cameraDevice = camera
-                    configureSessionLocked(camera, cc, allowHlg = allowHlgRetry)
+                    configureSessionLocked(camera, cc, myGen, allowHlg = allowHlgRetry, allowDualRawSnap = true)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    if (cameraDevice === camera) cameraDevice = null
-                    _telemetry.update { it.copy(isCameraActive = false, statusBanner = "Camera disconnected") }
+                    try { camera.close() } catch (_: Throwable) {}
+                    if (myGen == openGeneration) {
+                        isOpeningCamera = false
+                        if (cameraDevice === camera) cameraDevice = null
+                        _telemetry.update { it.copy(isCameraActive = false, statusBanner = "Camera disconnected") }
+                    }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
+                    try { camera.close() } catch (_: Throwable) {}
+                    if (myGen != openGeneration) return
+                    isOpeningCamera = false
                     if (cameraDevice === camera) cameraDevice = null
                     if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X && requestedId == "2") {
                         Log.w(TAG, "Hidden UW ID=2 open error=$error; falling back to logical ID=3 wide zoom")
@@ -515,177 +548,214 @@ class BistaCinemaController private constructor(private val appContext: Context)
                     }
                 }
             }, camHandler)
-        } catch (e: Exception) {
-            if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X && requestedId == "2") {
-                Log.w(TAG, "Hidden UW ID=2 exception; falling back to logical ID=3: ${e.message}")
+        } catch (t: Throwable) {
+            isOpeningCamera = false
+            val cfg = _config.value
+            if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X && actualCameraId == "2") {
+                Log.w(TAG, "Hidden UW ID=2 exception; falling back to logical ID=3: ${t.message}")
                 openActiveCameraLocked(allowHlgRetry, allowUwFallback = false)
             } else {
-                _telemetry.update { it.copy(lastError = "openCamera($requestedId) failed: ${e.message}") }
+                Log.e(TAG, "openActiveCameraLocked failed: ${t.message}", t)
+                _telemetry.update { it.copy(lastError = "openCamera failed: ${t.message}") }
             }
+        }
+    }
+
+    private fun createSafeImageReader(width: Int, height: Int, format: Int, maxImages: Int, usage: Long): ImageReader {
+        return try {
+            ImageReader.newInstance(width, height, format, maxImages, usage)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "ImageReader($width x $height fmt=$format usage=$usage) rejected; retrying default usage: ${e.message}")
+            ImageReader.newInstance(width, height, format, maxImages)
         }
     }
 
     private fun configureSessionLocked(
         camera: CameraDevice,
         cc: CameraCharacteristics,
-        allowHlg: Boolean
+        myGen: Long,
+        allowHlg: Boolean,
+        allowDualRawSnap: Boolean
     ) {
-        val cfg = _config.value
-        val mode = cfg.mode
-        val map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        try {
+            if (myGen != openGeneration) return
+            val cfg = _config.value
+            val mode = cfg.mode
+            val map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
 
-        closeReadersLocked()
+            closeReadersLocked()
 
-        // 1) Check ConstrainedHighSpeed path (FHD 120fps / 240fps on Rear Main)
-        val wantsHfr = mode.isHighSpeedSession
-        val hfrSize = Size(1920, 1080)
-        val hfrRanges = try { map.getHighSpeedVideoFpsRangesFor(hfrSize) } catch (_: Throwable) { null }
-        val chosenHfrRange = if (wantsHfr && hfrRanges != null) {
-            hfrRanges.firstOrNull { it.lower == mode.targetFps && it.upper == mode.targetFps }
-                ?: hfrRanges.firstOrNull { it.upper == mode.targetFps }
-        } else null
+            // 1) Check ConstrainedHighSpeed path (FHD 120fps / 240fps on Rear Main)
+            val wantsHfr = mode.isHighSpeedSession
+            val hfrSize = Size(1920, 1080)
+            val hfrRanges = try { map.getHighSpeedVideoFpsRangesFor(hfrSize) } catch (_: Throwable) { null }
+            val chosenHfrRange = if (wantsHfr && hfrRanges != null) {
+                hfrRanges.firstOrNull { it.lower == mode.targetFps && it.upper == mode.targetFps }
+                    ?: hfrRanges.firstOrNull { it.upper == mode.targetFps }
+            } else null
 
-        if (wantsHfr && chosenHfrRange != null) {
-            isHighSpeedActive = true
-            activeInputIsHlg = false
-            val reader = ImageReader.Builder(hfrSize.width, hfrSize.height)
-                .setImageFormat(ImageFormat.PRIVATE)
-                .setUsage(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
-                .setMaxImages(8)
-                .build()
-            reader.setOnImageAvailableListener({ r -> onLiveYuvImageAvailable(r) }, camHandler)
-            liveReader = reader
+            if (wantsHfr && chosenHfrRange != null) {
+                isHighSpeedActive = true
+                activeInputIsHlg = false
+                val reader = createSafeImageReader(
+                    hfrSize.width, hfrSize.height, ImageFormat.PRIVATE, 8, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                )
+                reader.setOnImageAvailableListener({ r -> onLiveYuvImageAvailable(r) }, camHandler)
+                liveReader = reader
 
-            val outConfig = OutputConfiguration(reader.surface)
+                val outConfig = OutputConfiguration(reader.surface)
+                val sessCfg = SessionConfiguration(
+                    SessionConfiguration.SESSION_HIGH_SPEED,
+                    listOf(outConfig),
+                    sessionExecutor,
+                    object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(session: CameraCaptureSession) {
+                            camHandler.post {
+                                if (myGen != openGeneration) {
+                                    try { session.close() } catch (_: Throwable) {}
+                                    return@post
+                                }
+                                captureSession = session
+                                _telemetry.update {
+                                    it.copy(
+                                        isCameraActive = true,
+                                        actualCameraId = actualCameraId,
+                                        statusBanner = "HFR ${chosenHfrRange.upper}fps Live (Cam $actualCameraId)",
+                                        lastError = null
+                                    )
+                                }
+                                applyLiveRepeatingRequestLocked(overrideHfrRange = chosenHfrRange)
+                            }
+                        }
+
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            camHandler.post {
+                                if (myGen != openGeneration) return@post
+                                Log.e(TAG, "High-speed session configure failed")
+                                _telemetry.update { it.copy(lastError = "HFR ${mode.targetFps}fps configure failed") }
+                            }
+                        }
+                    }
+                )
+                camera.createCaptureSession(sessCfg)
+                return
+            }
+
+            // 2) Standard / DirectRAW / HLG10 4K60 / Front 4K TAA-SR path
+            isHighSpeedActive = false
+            val outputs = ArrayList<OutputConfiguration>()
+
+            if (mode.isRawIsp) {
+                // Live 16-bit Bayer RAW stream directly into Vulkan Malvar-He-Cutler ISP!
+                val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                val rawSize = pickBestRawSize(rawSizes, prefer16x9 = (cfg.lens == BistaLens.MAIN_1X))
+                activeInputIsHlg = false
+
+                val reader = createSafeImageReader(
+                    rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 6,
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_READ_OFTEN
+                )
+                reader.setOnImageAvailableListener({ r -> onLiveRaw16ImageAvailable(r) }, camHandler)
+                liveReader = reader
+                outputs.add(OutputConfiguration(reader.surface))
+            } else {
+                // Exp-04 verified zero-copy YUV_420_888 HardwareBuffer -> Adreno 825 Vulkan YCbCr (extFmt=647)
+                // (use PRIVATE only when explicitly requesting HW HLG10 10-bit input profile)
+                val drProfiles = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                val supportsHlg10 = drProfiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+                val useHlg = allowHlg && cfg.colorMode == ColorScienceMode.HLG10 && supportsHlg10
+                activeInputIsHlg = useHlg
+
+                val liveFmt = if (useHlg) ImageFormat.PRIVATE else ImageFormat.YUV_420_888
+                val availSizes = map.getOutputSizes(liveFmt) ?: map.getOutputSizes(ImageFormat.YUV_420_888)
+                val streamSize = pickBestStreamSize(availSizes, mode.outWidth, mode.outHeight)
+
+                val reader = createSafeImageReader(
+                    streamSize.width, streamSize.height, liveFmt, 6, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                )
+                reader.setOnImageAvailableListener({ r -> onLiveYuvImageAvailable(r) }, camHandler)
+                liveReader = reader
+
+                val liveOut = OutputConfiguration(reader.surface).apply {
+                    if (useHlg) {
+                        dynamicRangeProfile = DynamicRangeProfiles.HLG10
+                    }
+                }
+                outputs.add(liveOut)
+
+                // Simultaneous LEVEL_3 full-res RAW_SENSOR reader for instant Zero-Sound DNG snaps!
+                val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                if (allowDualRawSnap && !useHlg && rawSizes != null && rawSizes.isNotEmpty()) {
+                    val maxRaw = rawSizes.maxByOrNull { it.width * it.height }!!
+                    val snapReader = ImageReader.newInstance(maxRaw.width, maxRaw.height, ImageFormat.RAW_SENSOR, 2)
+                    snapReader.setOnImageAvailableListener({ r -> onDngSnapImageAvailable(r) }, camHandler)
+                    dngSnapReader = snapReader
+                    outputs.add(OutputConfiguration(snapReader.surface))
+                }
+            }
+
+            pushEngineParamsLocked()
+
             val sessCfg = SessionConfiguration(
-                SessionConfiguration.SESSION_HIGH_SPEED,
-                listOf(outConfig),
+                SessionConfiguration.SESSION_REGULAR,
+                outputs,
                 sessionExecutor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        captureSession = session
-                        _telemetry.update {
-                            it.copy(
-                                isCameraActive = true,
-                                actualCameraId = actualCameraId,
-                                statusBanner = "HFR ${chosenHfrRange.upper}fps Live (Cam $actualCameraId)",
-                                lastError = null
-                            )
+                        camHandler.post {
+                            if (myGen != openGeneration) {
+                                try { session.close() } catch (_: Throwable) {}
+                                return@post
+                            }
+                            captureSession = session
+                            val tag = buildString {
+                                append(cfg.lens.label)
+                                append(" • ")
+                                append(mode.shortLabel)
+                                if (activeInputIsHlg) append(" • HW-HLG10")
+                                if (mode.isRawIsp) append(" • LIVE RAW16")
+                            }
+                            _telemetry.update {
+                                it.copy(
+                                    isCameraActive = true,
+                                    actualCameraId = actualCameraId,
+                                    statusBanner = tag,
+                                    lastError = null
+                                )
+                            }
+                            applyLiveRepeatingRequestLocked()
+                            if (_config.value.preRecordEnabled && recorder.state == BistaCinemaRecorder.State.IDLE) {
+                                armPreRecordLocked()
+                            }
                         }
-                        applyLiveRepeatingRequestLocked(overrideHfrRange = chosenHfrRange)
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        Log.e(TAG, "High-speed session configure failed")
-                        _telemetry.update { it.copy(lastError = "HFR ${mode.targetFps}fps configure failed") }
+                        camHandler.post {
+                            if (myGen != openGeneration) return@post
+                            if (activeInputIsHlg && allowHlg) {
+                                Log.w(TAG, "HLG10 session configure failed; retrying STANDARD YUV")
+                                configureSessionLocked(camera, cc, myGen, allowHlg = false, allowDualRawSnap = allowDualRawSnap)
+                            } else if (allowDualRawSnap && dngSnapReader != null) {
+                                Log.w(TAG, "Dual YUV+RAW session configure failed; retrying single-stream YUV")
+                                configureSessionLocked(camera, cc, myGen, allowHlg = false, allowDualRawSnap = false)
+                            } else {
+                                Log.e(TAG, "Camera2 session configure failed for cam=$actualCameraId")
+                                _telemetry.update { it.copy(lastError = "Camera session configure failed (cam $actualCameraId)") }
+                            }
+                        }
                     }
                 }
             )
             camera.createCaptureSession(sessCfg)
-            return
-        }
-
-        // 2) Standard / DirectRAW / HLG10 4K60 / Front 4K TAA-SR path
-        isHighSpeedActive = false
-        val outputs = ArrayList<OutputConfiguration>()
-
-        if (mode.isRawIsp) {
-            // Live 16-bit Bayer RAW stream directly into Vulkan Malvar-He-Cutler ISP!
-            val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
-            val rawSize = pickBestRawSize(rawSizes, prefer16x9 = (cfg.lens == BistaLens.MAIN_1X))
-            activeInputIsHlg = false
-
-            val reader = ImageReader.Builder(rawSize.width, rawSize.height)
-                .setImageFormat(ImageFormat.RAW_SENSOR)
-                .setUsage(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_READ_OFTEN)
-                .setMaxImages(6)
-                .build()
-            reader.setOnImageAvailableListener({ r -> onLiveRaw16ImageAvailable(r) }, camHandler)
-            liveReader = reader
-            outputs.add(OutputConfiguration(reader.surface))
-        } else {
-            // Zero-copy PRIVATE / YUV HardwareBuffer directly into Vulkan YCbCr ISP
-            val privSizes = map.getOutputSizes(ImageFormat.PRIVATE)
-                ?: map.getOutputSizes(ImageFormat.YUV_420_888)
-            val streamSize = pickBestStreamSize(privSizes, mode.outWidth, mode.outHeight)
-
-            val drProfiles = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
-            val supportsHlg10 = drProfiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
-            val useHlg = allowHlg && cfg.colorMode == ColorScienceMode.HLG10 && supportsHlg10
-            activeInputIsHlg = useHlg
-
-            val reader = ImageReader.Builder(streamSize.width, streamSize.height)
-                .setImageFormat(ImageFormat.PRIVATE)
-                .setUsage(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
-                .setMaxImages(6)
-                .build()
-            reader.setOnImageAvailableListener({ r -> onLiveYuvImageAvailable(r) }, camHandler)
-            liveReader = reader
-
-            val liveOut = OutputConfiguration(reader.surface).apply {
-                if (useHlg) {
-                    dynamicRangeProfile = DynamicRangeProfiles.HLG10
-                }
-            }
-            outputs.add(liveOut)
-
-            // Simultaneous LEVEL_3 full-res RAW_SENSOR reader for instant Zero-Sound DNG snaps!
-            val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
-            if (!useHlg && rawSizes != null && rawSizes.isNotEmpty()) {
-                val maxRaw = rawSizes.maxByOrNull { it.width * it.height }!!
-                val snapReader = ImageReader.Builder(maxRaw.width, maxRaw.height)
-                    .setImageFormat(ImageFormat.RAW_SENSOR)
-                    .setUsage(HardwareBuffer.USAGE_CPU_READ_OFTEN)
-                    .setMaxImages(2)
-                    .build()
-                snapReader.setOnImageAvailableListener({ r -> onDngSnapImageAvailable(r) }, camHandler)
-                dngSnapReader = snapReader
-                outputs.add(OutputConfiguration(snapReader.surface))
+        } catch (t: Throwable) {
+            Log.e(TAG, "configureSessionLocked exception: ${t.message}", t)
+            if (allowDualRawSnap && dngSnapReader != null) {
+                configureSessionLocked(camera, cc, myGen, allowHlg = false, allowDualRawSnap = false)
+            } else {
+                _telemetry.update { it.copy(lastError = "Camera configure error: ${t.message}") }
             }
         }
-
-        pushEngineParamsLocked()
-
-        val sessCfg = SessionConfiguration(
-            SessionConfiguration.SESSION_REGULAR,
-            outputs,
-            sessionExecutor,
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    captureSession = session
-                    val tag = buildString {
-                        append(cfg.lens.label)
-                        append(" • ")
-                        append(mode.shortLabel)
-                        if (activeInputIsHlg) append(" • HW-HLG10")
-                        if (mode.isRawIsp) append(" • LIVE RAW16")
-                    }
-                    _telemetry.update {
-                        it.copy(
-                            isCameraActive = true,
-                            actualCameraId = actualCameraId,
-                            statusBanner = tag,
-                            lastError = null
-                        )
-                    }
-                    applyLiveRepeatingRequestLocked()
-                    if (_config.value.preRecordEnabled && recorder.state == BistaCinemaRecorder.State.IDLE) {
-                        armPreRecordLocked()
-                    }
-                }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (activeInputIsHlg && allowHlg) {
-                        Log.w(TAG, "HLG10 session configure failed; retrying with STANDARD profile")
-                        configureSessionLocked(camera, cc, allowHlg = false)
-                    } else {
-                        Log.e(TAG, "Camera2 session configure failed for cam=$actualCameraId")
-                        _telemetry.update { it.copy(lastError = "Camera session configure failed (cam $actualCameraId)") }
-                    }
-                }
-            }
-        )
-        camera.createCaptureSession(sessCfg)
     }
 
     private fun applyLiveRepeatingRequestLocked(
@@ -1109,6 +1179,8 @@ class BistaCinemaController private constructor(private val appContext: Context)
     }
 
     private fun closeCameraLocked() {
+        openGeneration++
+        isOpeningCamera = false
         try { captureSession?.stopRepeating() } catch (_: Throwable) {}
         try { captureSession?.close() } catch (_: Throwable) {}
         try { cameraDevice?.close() } catch (_: Throwable) {}

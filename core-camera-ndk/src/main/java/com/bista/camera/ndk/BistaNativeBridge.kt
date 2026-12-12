@@ -78,6 +78,8 @@ object BistaNativeBridge {
 
     // ===== Phase 1 Live Vulkan 1.3 + HyperGimbal + Zero-Copy EGL Presenter =====
 
+    external fun engineSetDiagnosticPath(path: String)
+
     external fun engineCreate(
         outWidth: Int,
         outHeight: Int,

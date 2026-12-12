@@ -299,6 +299,15 @@ void BistaEglPresenter::setPreviewWindow(ANativeWindow* window, int32_t rotation
         if (window) ANativeWindow_release(window);
         return;
     }
+    previewRotDeg_ = ((rotationDeg % 360) + 360) % 360;
+    previewMirrorH_ = mirrorH;
+
+    // Fast-path: avoid disconnecting/reconnecting EGLSurface if the exact same ANativeWindow is already active
+    if (window && window == previewWindow_ && previewSurface_ != EGL_NO_SURFACE) {
+        ANativeWindow_release(window);
+        return;
+    }
+
     eglMakeCurrent(display_, pbufferSurface_, pbufferSurface_, context_);
     if (previewSurface_ != EGL_NO_SURFACE) {
         eglDestroySurface(display_, previewSurface_);
@@ -309,10 +318,12 @@ void BistaEglPresenter::setPreviewWindow(ANativeWindow* window, int32_t rotation
         previewWindow_ = nullptr;
     }
 
-    previewRotDeg_ = ((rotationDeg % 360) + 360) % 360;
-    previewMirrorH_ = mirrorH;
-
     if (window) {
+        if (ANativeWindow_getWidth(window) <= 0 || ANativeWindow_getHeight(window) <= 0) {
+            EGL_LOGE("Ignoring preview window with non-positive dimensions");
+            ANativeWindow_release(window);
+            return;
+        }
         previewWindow_ = window;
         previewSurface_ = eglCreateWindowSurface(display_, config8_, previewWindow_, nullptr);
         if (previewSurface_ == EGL_NO_SURFACE) {
