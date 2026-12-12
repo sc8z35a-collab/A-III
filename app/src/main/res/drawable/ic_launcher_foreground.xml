@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer precision aperture ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="4.5"
+        android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z" />
+    <!-- Inner sensor reticle -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFB300"
+        android:strokeWidth="3"
+        android:pathData="M54,36 A18,18 0 1,1 53.99,36 Z" />
+    <!-- Optical center dot -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M54,48 A6,6 0 1,1 53.99,48 Z" />
+    <!-- Crosshair ticks -->
+    <path
+        android:strokeColor="#00E5FF"
+        android:strokeWidth="2.5"
+        android:pathData="M54,16 L54,24 M54,84 L54,92 M16,54 L24,54 M84,54 L92,54" />
+</vector>
