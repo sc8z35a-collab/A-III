@@ -139,4 +139,11 @@ object BistaNativeBridge {
 
     /** Copies latest 64x32 GPU Luma Waveform histogram into outBins2048. */
     external fun engineCopyWaveformScope(handle: Long, outBins2048: IntArray): Boolean
+
+    /** Returns live Vulkan Swapchain + Encoder Transfer Tier diagnostic summary. */
+    external fun engineGetDiagnostics(handle: Long): String
+
+    /** Returns count of frames successfully swapped to MediaCodec encoder surface. */
+    external fun engineGetEncoderFramesPresented(handle: Long): Long
 }
+

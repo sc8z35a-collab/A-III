@@ -10,7 +10,6 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
@@ -20,10 +19,12 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -37,21 +38,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Application-scoped singleton orchestrator for BISTA Phase 1 Live Video-First Cinema Engine.
- * Owns Camera2 session, native Adreno 825 Vulkan 1.3 + 466Hz HyperGimbal engine,
- * 160 Mbps 10-bit HEVC recorder (with 15s Pre-Record Time-Machine), and zero-sound DNG snap.
- *
- * Kept application-scoped so Android 17 Foreground Service (BistaCaptureForegroundService)
- * can continue full-resolution stabilized video recording seamlessly while the screen is OFF.
+ * Zero-Bug Hardened:
+ *  - Display-rotation aware preview & tap-to-focus coordinate projection (with active zoom crop)
+ *  - One-shot AF trigger (never sticky in repeating request!)
+ *  - Hardware AE exposure compensation + exact EXIF orientation on Zero-Sound DNG snaps
+ *  - Deadlock-free startRecording / stopRecording + full native diagnostics telemetry
  */
 class BistaCinemaController private constructor(private val appContext: Context) {
 
@@ -108,6 +113,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
     private var engineOutH = 0
 
     @Volatile private var previewSurface: Surface? = null
+    @Volatile private var displayRotationDeg: Int = 0
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
     @Volatile private var liveReader: ImageReader? = null
@@ -121,6 +127,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
     @Volatile private var activeWhiteLevel: Float = 1023f
     @Volatile private var activeInputIsHlg: Boolean = false
     @Volatile private var isHighSpeedActive: Boolean = false
+    @Volatile private var activeHfrRange: Range<Int>? = null
     @Volatile private var isOpeningCamera: Boolean = false
     @Volatile private var openGeneration: Long = 0L
 
@@ -132,6 +139,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
     private val dngSnapCounter = AtomicInteger(0)
     private val screenOffFrameCounter = AtomicLong(0L)
     private val isProcessingFrame = AtomicBoolean(false)
+    private var directRawScratch: ByteBuffer? = null
 
     private var fpsWindowStartNs = 0L
     private var fpsWindowCount = 0
@@ -147,6 +155,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
     }
 
+    fun clearError() {
+        _telemetry.update { it.copy(lastError = null) }
+    }
+
     fun copyLatestWaveform(outBins2048: IntArray): Boolean {
         val h = engineHandle
         if (h == 0L) return false
@@ -157,9 +169,42 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
     }
 
+    fun setDisplayRotation(rotationDeg: Int) {
+        val norm = ((rotationDeg % 360) + 360) % 360
+        if (displayRotationDeg == norm) return
+        displayRotationDeg = norm
+        _telemetry.update { it.copy(displayRotationDeg = norm) }
+        camHandler.post {
+            reapplyPreviewSurfaceLocked()
+        }
+    }
+
+    private fun computePreviewRotationDeg(isFront: Boolean): Int {
+        return if (isFront) {
+            (activeSensorOrientation + displayRotationDeg) % 360
+        } else {
+            (activeSensorOrientation - displayRotationDeg + 360) % 360
+        }
+    }
+
+    private fun reapplyPreviewSurfaceLocked() {
+        val surf = previewSurface?.takeIf { it.isValid } ?: return
+        val h = engineHandle
+        if (h == 0L) return
+        val isFront = _config.value.lens.isFront
+        BistaNativeBridge.engineSetPreviewSurface(
+            h, surf, computePreviewRotationDeg(isFront), isFront
+        )
+        val diag = try { BistaNativeBridge.engineGetDiagnostics(h) } catch (_: Throwable) { "" }
+        if (diag.isNotEmpty()) {
+            _telemetry.update { it.copy(engineDiag = diag) }
+        }
+    }
+
     fun startCamera() {
         camHandler.post {
             if (cameraDevice != null || isOpeningCamera) {
+                reapplyPreviewSurfaceLocked()
                 pushEngineParamsLocked()
                 return@post
             }
@@ -169,8 +214,9 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
     fun stopCameraIfNotRecording() {
         camHandler.post {
-            if (recorder.state == BistaCinemaRecorder.State.RECORDING) {
-                // Keep camera + Vulkan + encoder running cleanly for Screen-Off FGS!
+            if (recorder.state == BistaCinemaRecorder.State.RECORDING ||
+                recorder.state == BistaCinemaRecorder.State.STOPPING
+            ) {
                 detachPreviewSurfaceLocked()
                 return@post
             }
@@ -188,13 +234,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
         camHandler.post {
             if (!surface.isValid) return@post
             previewSurface = surface
-            val h = engineHandle
-            if (h != 0L) {
-                val cfg = _config.value
-                BistaNativeBridge.engineSetPreviewSurface(
-                    h, surface, activeSensorOrientation, cfg.lens.isFront
-                )
-            }
+            reapplyPreviewSurfaceLocked()
         }
     }
 
@@ -212,6 +252,14 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
     }
 
+    private fun buildLiveBanner(cfg: CinemaConfig): String = buildString {
+        append(cfg.activeLensLabel)
+        append(" • ")
+        append(cfg.mode.shortLabel)
+        if (activeInputIsHlg) append(" • HW-HLG10")
+        if (cfg.mode.isRawIsp) append(" • LIVE RAW16")
+    }
+
     fun updateConfig(transform: (CinemaConfig) -> CinemaConfig) {
         val prev = _config.value
         val next = transform(prev)
@@ -224,10 +272,11 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
         camHandler.post {
             if (needsSessionRestart) {
-                if (recorder.state == BistaCinemaRecorder.State.RECORDING) {
-                    // Do not interrupt active recording on lens/mode switch
+                if (recorder.state == BistaCinemaRecorder.State.RECORDING ||
+                    recorder.state == BistaCinemaRecorder.State.STOPPING
+                ) {
                     _config.value = prev
-                    _telemetry.update { it.copy(statusBanner = "Stop REC before switching lens/mode") }
+                    _telemetry.update { it.copy(statusBanner = "録画停止後にレンズ/モードを切替してください") }
                     return@post
                 }
                 if (recorder.state == BistaCinemaRecorder.State.PRE_RECORD_ARMED) {
@@ -239,18 +288,20 @@ class BistaCinemaController private constructor(private val appContext: Context)
                     armPreRecordLocked()
                 }
             } else {
-                // Handle live Pre-Record toggle
                 if (prev.preRecordEnabled != next.preRecordEnabled &&
-                    recorder.state != BistaCinemaRecorder.State.RECORDING
+                    recorder.state != BistaCinemaRecorder.State.RECORDING &&
+                    recorder.state != BistaCinemaRecorder.State.STOPPING
                 ) {
                     if (next.preRecordEnabled) armPreRecordLocked() else disarmPreRecordLocked()
                 }
-                // Live Vulkan + Camera2 parameter update (zero session restart!)
                 if (prev.gimbalMode != next.gimbalMode && engineHandle != 0L) {
                     BistaNativeBridge.engineResetStabilizer(engineHandle)
                 }
                 pushEngineParamsLocked()
-                applyLiveRepeatingRequestLocked()
+                applyLiveRepeatingRequestLocked(overrideHfrRange = activeHfrRange)
+                if (recorder.state == BistaCinemaRecorder.State.IDLE) {
+                    _telemetry.update { it.copy(statusBanner = buildLiveBanner(next)) }
+                }
             }
         }
     }
@@ -259,9 +310,27 @@ class BistaCinemaController private constructor(private val appContext: Context)
         camHandler.post {
             val cc = activeCharacteristics ?: return@post
             val activeArray = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-            // Map portrait/landscape tap into active array coordinates
-            val cx = (normX.coerceIn(0.05f, 0.95f) * activeArray.width()).toInt()
-            val cy = (normY.coerceIn(0.05f, 0.95f) * activeArray.height()).toInt()
+            val cfg = _config.value
+            val rot = computePreviewRotationDeg(cfg.lens.isFront)
+
+            // Inverse-map screen normalized coordinates (nx, ny) -> sensor coordinates (su, sv)
+            var tx = normX.coerceIn(0.05f, 0.95f)
+            val ty = normY.coerceIn(0.05f, 0.95f)
+            if (cfg.lens.isFront) tx = 1.0f - tx
+
+            val (rotU, rotV) = when (rot) {
+                90 -> ty to (1.0f - tx)
+                180 -> (1.0f - tx) to (1.0f - ty)
+                270 -> (1.0f - ty) to tx
+                else -> tx to ty
+            }
+            // Account for current digital/SR zoom factor around sensor center
+            val effZoom = cfg.zoomFactor.coerceIn(1.0f, 4.0f)
+            val sensorU = (0.5f + (rotU - 0.5f) / effZoom).coerceIn(0.04f, 0.96f)
+            val sensorV = (0.5f + (rotV - 0.5f) / effZoom).coerceIn(0.04f, 0.96f)
+
+            val cx = (sensorU * activeArray.width()).toInt()
+            val cy = (sensorV * activeArray.height()).toInt()
             val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).toInt().coerceAtLeast(64)
             val left = (cx - half).coerceIn(0, activeArray.width() - 2)
             val top = (cy - half).coerceIn(0, activeArray.height() - 2)
@@ -269,121 +338,139 @@ class BistaCinemaController private constructor(private val appContext: Context)
             val h = (half * 2).coerceAtMost(activeArray.height() - top)
             currentActiveAfRegion = MeteringRectangle(left, top, w, h, MeteringRectangle.METERING_WEIGHT_MAX - 1)
             _config.update { it.copy(autoFocus = true) }
-            applyLiveRepeatingRequestLocked(triggerAf = true)
+
+            // Update repeating request with region + IDLE trigger, then fire ONE-SHOT AF trigger!
+            applyLiveRepeatingRequestLocked(overrideHfrRange = activeHfrRange)
+            triggerOneShotAutoFocusLocked()
         }
     }
 
-    fun startRecording(): Boolean {
-        var started = false
-        val latch = java.util.concurrent.CountDownLatch(1)
+    private fun runOnCamThreadSync(timeoutMs: Long, block: () -> Unit) {
+        if (Looper.myLooper() == camThread.looper) {
+            block()
+            return
+        }
+        val latch = CountDownLatch(1)
         camHandler.post {
             try {
-                if (cameraDevice == null) {
-                    openActiveCameraLocked(allowHlgRetry = true, allowUwFallback = true)
-                }
-                val h = engineHandle
-                if (h == 0L) {
-                    _telemetry.update { it.copy(lastError = "Vulkan engine not initialized") }
-                    return@post
-                }
-                val cfg = _config.value
-                // If already PRE_RECORD_ARMED, recorder reuses its existing attached encoder surface!
-                val wasPreRec = (recorder.state == BistaCinemaRecorder.State.PRE_RECORD_ARMED)
-                val roll = _telemetry.value.horizonRollDeg
-                val orientationHint = if (cfg.gimbalMode == HyperGimbalMode.HORIZON_360) {
-                    0 // 360° Horizon Lock always delivers true level landscape pixels
-                } else {
-                    when {
-                        roll in -135f..-45f -> 90   // Upright portrait
-                        roll in 45f..135f -> 270    // Reverse portrait
-                        roll > 135f || roll < -135f -> 180 // Reverse landscape
-                        else -> 0                   // Standard landscape
-                    }
-                }
-                val handle = recorder.startRecording(cfg, orientationHint)
-                if (handle != null) {
-                    if (!wasPreRec) {
-                        BistaNativeBridge.engineSetEncoderSurface(h, handle.inputSurface, handle.is10Bit)
-                    }
-                    screenOffFrameCounter.set(0L)
-                    started = true
-                    _telemetry.update {
-                        it.copy(
-                            isRecording = true,
-                            isPreRecordArmed = false,
-                            activeCodecName = handle.codecName,
-                            statusBanner = if (wasPreRec) "REC + Pre-Record Flushed!" else "REC ${cfg.mode.shortLabel} ${cfg.bitrateMbps}Mbps",
-                            lastError = null
-                        )
-                    }
-                }
+                block()
             } finally {
                 latch.countDown()
             }
         }
-        try { latch.await(3, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
+    }
+
+    fun startRecording(): Boolean {
+        var started = false
+        runOnCamThreadSync(5000L) {
+            if (cameraDevice == null && !isOpeningCamera) {
+                openActiveCameraLocked(allowHlgRetry = true, allowUwFallback = true)
+            }
+            val h = engineHandle
+            if (h == 0L) {
+                _telemetry.update { it.copy(lastError = "Vulkanエンジンが初期化されていません") }
+                return@runOnCamThreadSync
+            }
+            val cfg = _config.value
+            val wasPreRec = (recorder.state == BistaCinemaRecorder.State.PRE_RECORD_ARMED)
+            val roll = _telemetry.value.horizonRollDeg
+            val orientationHint = if (cfg.gimbalMode == HyperGimbalMode.HORIZON_360) {
+                0
+            } else {
+                when {
+                    roll in -135f..-45f -> 90
+                    roll in 45f..135f -> 270
+                    roll > 135f || roll < -135f -> 180
+                    else -> 0
+                }
+            }
+            val handle = recorder.startRecording(cfg, orientationHint)
+            if (handle != null) {
+                if (!wasPreRec) {
+                    BistaNativeBridge.engineSetEncoderSurface(h, handle.inputSurface, handle.is10Bit)
+                }
+                screenOffFrameCounter.set(0L)
+                started = true
+                _telemetry.update {
+                    it.copy(
+                        isRecording = true,
+                        isPreRecordArmed = false,
+                        activeCodecName = handle.codecName,
+                        statusBanner = if (wasPreRec) "REC + 15sプリ録画結合中" else "REC ${cfg.mode.shortLabel} ${cfg.bitrateMbps}Mbps",
+                        lastError = null
+                    )
+                }
+            }
+        }
         return started
     }
 
     fun stopRecording(): BistaCinemaRecorder.FinalizedClip? {
         var clip: BistaCinemaRecorder.FinalizedClip? = null
-        val latch = java.util.concurrent.CountDownLatch(1)
-        camHandler.post {
-            try {
-                val h = engineHandle
-                if (h != 0L) {
-                    BistaNativeBridge.engineSetEncoderSurface(h, null, false)
-                }
-                clip = recorder.stopAll()
-                val savedLabel = clip?.let {
-                    "${it.displayName} (${it.framesWritten}f / ${it.durationMs / 1000}s)"
-                }
-                _telemetry.update {
-                    it.copy(
-                        isRecording = false,
-                        isPreRecordArmed = false,
-                        preRecordBufferedSec = 0f,
-                        recordingElapsedMs = 0L,
-                        lastSavedMedia = savedLabel ?: it.lastSavedMedia,
-                        statusBanner = if (savedLabel != null) "Saved: ${clip!!.displayName}" else "Stopped"
-                    )
-                }
-                // Re-arm Pre-Record automatically if user had Pre-Record enabled
-                if (_config.value.preRecordEnabled && cameraDevice != null) {
-                    armPreRecordLocked()
-                }
-            } finally {
-                latch.countDown()
+        runOnCamThreadSync(8000L) {
+            val h = engineHandle
+            val encPresented = if (h != 0L) {
+                try { BistaNativeBridge.engineGetEncoderFramesPresented(h) } catch (_: Throwable) { 0L }
+            } else 0L
+            if (h != 0L) {
+                BistaNativeBridge.engineSetEncoderSurface(h, null, false)
+            }
+            clip = recorder.stopAll()
+            val savedClip = clip
+            val savedLabel = savedClip?.let {
+                "${it.displayName} (${it.framesWritten}f / ${"%.1f".format(it.durationMs / 1000f)}s)"
+            }
+            _telemetry.update {
+                it.copy(
+                    isRecording = false,
+                    isPreRecordArmed = false,
+                    preRecordBufferedSec = 0f,
+                    recordingElapsedMs = 0L,
+                    encoderFramesPresented = encPresented,
+                    audioDb = -60f,
+                    lastSavedMedia = savedLabel ?: it.lastSavedMedia,
+                    lastSavedUri = savedClip?.uri?.toString() ?: it.lastSavedUri,
+                    statusBanner = if (savedClip != null) "保存完了: ${savedClip.displayName}" else buildLiveBanner(_config.value)
+                )
+            }
+            if (_config.value.preRecordEnabled && cameraDevice != null) {
+                armPreRecordLocked()
             }
         }
-        try { latch.await(3, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
         return clip
     }
 
     /**
      * Captures a full-resolution 100% silent lossless Adobe DNG (.dng) into Pictures/BISTA/.
-     * Works during viewfinder idle, active 4K60 video recording, AND screen-off FGS!
      */
     fun captureSilentDng() {
         camHandler.post {
             val cfg = _config.value
             if (cfg.mode.isRawIsp) {
                 pendingLiveRawDngSnap.set(true)
-                _telemetry.update { it.copy(statusBanner = "Capturing Silent RAW DNG...") }
+                _telemetry.update { it.copy(statusBanner = "無音RAW DNG撮影中...") }
                 return@post
             }
             val cam = cameraDevice
             val sess = captureSession
             val rawReader = dngSnapReader
             if (cam == null || sess == null || rawReader == null) {
-                _telemetry.update { it.copy(statusBanner = "RAW DNG snap unavailable in current HFR session") }
+                _telemetry.update {
+                    it.copy(
+                        statusBanner = if (isHighSpeedActive) "HFRモード中は無音DNG非対応 (4K60/RAWへ切替)"
+                        else if (activeInputIsHlg) "HW-HLG10入力時は無音DNG非対応 (BISTA-Log/Rec709で使用可)"
+                        else "無音DNGストリーム準備中"
+                    )
+                }
                 return@post
             }
             try {
-                // Pure Camera2 RAW_SENSOR capture — ZERO MediaActionSound, ZERO HAL JPEG!
                 val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(rawReader.surface)
-                    applyCommonControls(this, cfg)
+                    applyCommonControls(this, cfg, overrideHfrRange = null)
                 }
                 sess.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(
@@ -400,10 +487,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
                         }
                     }
                 }, camHandler)
-                _telemetry.update { it.copy(statusBanner = "Silent DNG fired...") }
+                _telemetry.update { it.copy(statusBanner = "無音DNGシャッター実行...") }
             } catch (e: Exception) {
                 Log.e(TAG, "Silent DNG capture failed: ${e.message}")
-                _telemetry.update { it.copy(lastError = "Silent DNG failed: ${e.message}") }
+                _telemetry.update { it.copy(lastError = "無音DNG失敗: ${e.message}") }
             }
         }
     }
@@ -418,7 +505,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 it.copy(
                     isPreRecordArmed = true,
                     activeCodecName = handle.codecName,
-                    statusBanner = "PRE-REC 15s Time-Machine Armed"
+                    statusBanner = "PRE-REC 15s 待機中"
                 )
             }
         }
@@ -435,7 +522,8 @@ class BistaCinemaController private constructor(private val appContext: Context)
             it.copy(
                 isPreRecordArmed = false,
                 preRecordBufferedSec = 0f,
-                statusBanner = "Pre-Record Disarmed"
+                audioDb = -60f,
+                statusBanner = buildLiveBanner(_config.value)
             )
         }
     }
@@ -452,24 +540,30 @@ class BistaCinemaController private constructor(private val appContext: Context)
             BistaNativeBridge.engineCreate(outW, outH, outW, outH)
         } catch (t: Throwable) {
             Log.e(TAG, "engineCreate threw: ${t.message}", t)
-            _telemetry.update { it.copy(lastError = "Vulkan engine error: ${t.message}") }
+            _telemetry.update { it.copy(lastError = "Vulkan初期化例外: ${t.message}") }
             return
         }
         if (h == 0L) {
-            _telemetry.update { it.copy(lastError = "Failed to initialize Adreno 825 Vulkan 1.3 Engine") }
+            _telemetry.update { it.copy(lastError = "Adreno 825 Vulkan 1.3エンジンの初期化に失敗しました") }
             return
         }
         engineHandle = h
         engineOutW = outW
         engineOutH = outH
+        val diag = try { BistaNativeBridge.engineGetDiagnostics(h) } catch (_: Throwable) { "" }
+        _telemetry.update { it.copy(engineDiag = diag) }
     }
 
     private fun openActiveCameraLocked(allowHlgRetry: Boolean, allowUwFallback: Boolean) {
         try {
             if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 isOpeningCamera = false
-                _telemetry.update { it.copy(lastError = "Missing CAMERA permission") }
+                _telemetry.update { it.copy(lastError = "カメラ権限がありません") }
                 return
+            }
+
+            if (cameraDevice != null) {
+                closeCameraLocked()
             }
 
             isOpeningCamera = true
@@ -482,11 +576,12 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 cameraManager.getCameraCharacteristics(requestedId)
             } catch (e: Exception) {
                 if (allowUwFallback && cfg.lens == BistaLens.ULTRAWIDE_06X) {
+                    isOpeningCamera = false
                     openActiveCameraLocked(allowHlgRetry, allowUwFallback = false)
                     return
                 }
                 isOpeningCamera = false
-                _telemetry.update { it.copy(lastError = "Camera $requestedId unavailable: ${e.message}") }
+                _telemetry.update { it.copy(lastError = "カメラ $requestedId 取得不可: ${e.message}") }
                 return
             }
 
@@ -509,9 +604,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 return
             }
 
-            previewSurface?.takeIf { it.isValid }?.let { surf ->
-                BistaNativeBridge.engineSetPreviewSurface(engineHandle, surf, activeSensorOrientation, cfg.lens.isFront)
-            }
+            reapplyPreviewSurfaceLocked()
             BistaNativeBridge.engineResetStabilizer(engineHandle)
             pushEngineParamsLocked()
 
@@ -531,7 +624,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                     if (myGen == openGeneration) {
                         isOpeningCamera = false
                         if (cameraDevice === camera) cameraDevice = null
-                        _telemetry.update { it.copy(isCameraActive = false, statusBanner = "Camera disconnected") }
+                        _telemetry.update { it.copy(isCameraActive = false, statusBanner = "カメラ切断") }
                     }
                 }
 
@@ -556,7 +649,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 openActiveCameraLocked(allowHlgRetry, allowUwFallback = false)
             } else {
                 Log.e(TAG, "openActiveCameraLocked failed: ${t.message}", t)
-                _telemetry.update { it.copy(lastError = "openCamera failed: ${t.message}") }
+                _telemetry.update { it.copy(lastError = "openCamera失敗: ${t.message}") }
             }
         }
     }
@@ -565,7 +658,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
         return try {
             ImageReader.newInstance(width, height, format, maxImages, usage)
         } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "ImageReader($width x $height fmt=$format usage=$usage) rejected; retrying default usage: ${e.message}")
+            Log.w(TAG, "ImageReader($width x $height fmt=$format usage=$usage) rejected; retrying default: ${e.message}")
             ImageReader.newInstance(width, height, format, maxImages)
         }
     }
@@ -585,7 +678,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
             closeReadersLocked()
 
-            // 1) Check ConstrainedHighSpeed path (FHD 120fps / 240fps on Rear Main)
+            // 1) ConstrainedHighSpeed path (FHD 120fps / 240fps on Rear Main)
             val wantsHfr = mode.isHighSpeedSession
             val hfrSize = Size(1920, 1080)
             val hfrRanges = try { map.getHighSpeedVideoFpsRangesFor(hfrSize) } catch (_: Throwable) { null }
@@ -596,6 +689,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
             if (wantsHfr && chosenHfrRange != null) {
                 isHighSpeedActive = true
+                activeHfrRange = chosenHfrRange
                 activeInputIsHlg = false
                 val reader = createSafeImageReader(
                     hfrSize.width, hfrSize.height, ImageFormat.PRIVATE, 8, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
@@ -620,7 +714,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                                     it.copy(
                                         isCameraActive = true,
                                         actualCameraId = actualCameraId,
-                                        statusBanner = "HFR ${chosenHfrRange.upper}fps Live (Cam $actualCameraId)",
+                                        statusBanner = "HFR ${chosenHfrRange.upper}fps (Cam $actualCameraId)",
                                         lastError = null
                                     )
                                 }
@@ -631,8 +725,11 @@ class BistaCinemaController private constructor(private val appContext: Context)
                         override fun onConfigureFailed(session: CameraCaptureSession) {
                             camHandler.post {
                                 if (myGen != openGeneration) return@post
-                                Log.e(TAG, "High-speed session configure failed")
-                                _telemetry.update { it.copy(lastError = "HFR ${mode.targetFps}fps configure failed") }
+                                Log.w(TAG, "High-speed session configure failed; falling back to 4K60 Cinema")
+                                _config.update { it.copy(mode = CinemaVideoMode.UHD_4K_60) }
+                                closeCameraLocked()
+                                openActiveCameraLocked(allowHlgRetry = true, allowUwFallback = true)
+                                _telemetry.update { it.copy(lastError = "HFR ${mode.targetFps}fps非対応のため4K60へ自動復帰") }
                             }
                         }
                     }
@@ -643,10 +740,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
             // 2) Standard / DirectRAW / HLG10 4K60 / Front 4K TAA-SR path
             isHighSpeedActive = false
+            activeHfrRange = null
             val outputs = ArrayList<OutputConfiguration>()
 
             if (mode.isRawIsp) {
-                // Live 16-bit Bayer RAW stream directly into Vulkan Malvar-He-Cutler ISP!
                 val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
                 val rawSize = pickBestRawSize(rawSizes, prefer16x9 = (cfg.lens == BistaLens.MAIN_1X))
                 activeInputIsHlg = false
@@ -659,8 +756,6 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 liveReader = reader
                 outputs.add(OutputConfiguration(reader.surface))
             } else {
-                // Exp-04 verified zero-copy YUV_420_888 HardwareBuffer -> Adreno 825 Vulkan YCbCr (extFmt=647)
-                // (use PRIVATE only when explicitly requesting HW HLG10 10-bit input profile)
                 val drProfiles = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
                 val supportsHlg10 = drProfiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
                 val useHlg = allowHlg && cfg.colorMode == ColorScienceMode.HLG10 && supportsHlg10
@@ -668,7 +763,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
                 val liveFmt = if (useHlg) ImageFormat.PRIVATE else ImageFormat.YUV_420_888
                 val availSizes = map.getOutputSizes(liveFmt) ?: map.getOutputSizes(ImageFormat.YUV_420_888)
-                val streamSize = pickBestStreamSize(availSizes, mode.outWidth, mode.outHeight)
+                val streamSize = pickBestStreamSize(map, liveFmt, availSizes, mode.outWidth, mode.outHeight, mode.targetFps)
 
                 val reader = createSafeImageReader(
                     streamSize.width, streamSize.height, liveFmt, 6, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
@@ -683,7 +778,6 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 }
                 outputs.add(liveOut)
 
-                // Simultaneous LEVEL_3 full-res RAW_SENSOR reader for instant Zero-Sound DNG snaps!
                 val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
                 if (allowDualRawSnap && !useHlg && rawSizes != null && rawSizes.isNotEmpty()) {
                     val maxRaw = rawSizes.maxByOrNull { it.width * it.height }!!
@@ -708,18 +802,11 @@ class BistaCinemaController private constructor(private val appContext: Context)
                                 return@post
                             }
                             captureSession = session
-                            val tag = buildString {
-                                append(cfg.lens.label)
-                                append(" • ")
-                                append(mode.shortLabel)
-                                if (activeInputIsHlg) append(" • HW-HLG10")
-                                if (mode.isRawIsp) append(" • LIVE RAW16")
-                            }
                             _telemetry.update {
                                 it.copy(
                                     isCameraActive = true,
                                     actualCameraId = actualCameraId,
-                                    statusBanner = tag,
+                                    statusBanner = buildLiveBanner(_config.value),
                                     lastError = null
                                 )
                             }
@@ -741,7 +828,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                                 configureSessionLocked(camera, cc, myGen, allowHlg = false, allowDualRawSnap = false)
                             } else {
                                 Log.e(TAG, "Camera2 session configure failed for cam=$actualCameraId")
-                                _telemetry.update { it.copy(lastError = "Camera session configure failed (cam $actualCameraId)") }
+                                _telemetry.update { it.copy(lastError = "Cameraセッション構築失敗 (cam $actualCameraId)") }
                             }
                         }
                     }
@@ -753,13 +840,30 @@ class BistaCinemaController private constructor(private val appContext: Context)
             if (allowDualRawSnap && dngSnapReader != null) {
                 configureSessionLocked(camera, cc, myGen, allowHlg = false, allowDualRawSnap = false)
             } else {
-                _telemetry.update { it.copy(lastError = "Camera configure error: ${t.message}") }
+                _telemetry.update { it.copy(lastError = "Camera構成エラー: ${t.message}") }
             }
         }
     }
 
+    private fun triggerOneShotAutoFocusLocked() {
+        val cam = cameraDevice ?: return
+        val sess = captureSession ?: return
+        val surface = liveReader?.surface ?: return
+        if (isHighSpeedActive) return // ConstrainedHighSpeed forbids arbitrary single capture AF bursts
+        val cfg = _config.value
+        try {
+            val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(surface)
+                applyCommonControls(this, cfg, overrideHfrRange = null)
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            }
+            sess.capture(req.build(), null, camHandler)
+        } catch (e: Exception) {
+            Log.w(TAG, "One-shot AF trigger failed: ${e.message}")
+        }
+    }
+
     private fun applyLiveRepeatingRequestLocked(
-        triggerAf: Boolean = false,
         overrideHfrRange: Range<Int>? = null
     ) {
         val cam = cameraDevice ?: return
@@ -771,9 +875,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
             val builder = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 addTarget(surface)
                 applyCommonControls(this, cfg, overrideHfrRange)
-                if (triggerAf) {
-                    set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                }
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
 
             val cb = object : CameraCaptureSession.CaptureCallback() {
@@ -805,7 +907,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
             }
         } catch (e: Exception) {
             Log.e(TAG, "setRepeatingRequest failed: ${e.message}")
-            _telemetry.update { it.copy(lastError = "CaptureRequest error: ${e.message}") }
+            _telemetry.update { it.copy(lastError = "CaptureRequestエラー: ${e.message}") }
         }
     }
 
@@ -815,23 +917,19 @@ class BistaCinemaController private constructor(private val appContext: Context)
         overrideHfrRange: Range<Int>? = null
     ) {
         val cc = activeCharacteristics
-        // Always disable Xiaomi HAL video EIS so it never fights BISTA HyperGimbal!
         req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
 
-        // OIS control: automatically OFF in HYPERGIMBAL / HORIZON_360 (verified Exp-11 requirement!)
         req.set(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
             if (cfg.effectiveOisOn) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
             else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
         )
 
-        // Minimize OEM over-sharpening/plastic NR for clean cinema texture
-        if (!cfg.mode.isRawIsp) {
+        if (!cfg.mode.isRawIsp && !isHighSpeedActive) {
             req.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
             req.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
         }
 
-        // Target FPS range
         if (overrideHfrRange != null) {
             req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, overrideHfrRange)
         } else if (cc != null) {
@@ -845,14 +943,19 @@ class BistaCinemaController private constructor(private val appContext: Context)
             }
         }
 
-        // Logical ultra-wide fallback zoom ratio
-        if (logicalWideZoomRatio < 0.99f) {
+        if (logicalWideZoomRatio < 0.99f && !isHighSpeedActive) {
             req.set(CaptureRequest.CONTROL_ZOOM_RATIO, logicalWideZoomRatio)
         }
 
-        // Exposure: Auto vs Full Manual (ISO 50..2239 analog verified + Shutter 51us..1s)
+        // Exposure: True hardware AE compensation in Auto mode + full manual ISO/Shutter in Manual mode
         if (cfg.autoExposure || isHighSpeedActive) {
             req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            val aeRange = cc?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val aeStep = cc?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+            if (aeRange != null && aeStep > 0f) {
+                val steps = (cfg.evComp / aeStep).roundToInt().coerceIn(aeRange.lower, aeRange.upper)
+                req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
+            }
         } else {
             val isoRange = cc?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             val expRange = cc?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -869,11 +972,13 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
 
         // Focus: Continuous Video AF vs Manual Focus (diopters)
-        if (cfg.autoFocus) {
+        if (cfg.autoFocus || isHighSpeedActive) {
             req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            currentActiveAfRegion?.let { region ->
-                req.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-                req.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+            if (!isHighSpeedActive) {
+                currentActiveAfRegion?.let { region ->
+                    req.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                    req.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                }
             }
         } else {
             val minFocusDist = cc?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
@@ -911,6 +1016,25 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
     }
 
+    private fun ensureDirectRawCopy(buf: ByteBuffer): ByteBuffer {
+        if (buf.isDirect) return buf
+        val cap = buf.capacity()
+        var scratch = directRawScratch
+        if (scratch == null || scratch.capacity() < cap) {
+            scratch = ByteBuffer.allocateDirect(cap)
+            directRawScratch = scratch
+        }
+        val prevPos = buf.position()
+        val prevLim = buf.limit()
+        buf.rewind()
+        scratch.clear()
+        scratch.put(buf)
+        scratch.flip()
+        buf.limit(prevLim)
+        buf.position(prevPos.coerceAtMost(prevLim))
+        return scratch
+    }
+
     private fun onLiveRaw16ImageAvailable(reader: ImageReader) {
         val image = try { reader.acquireLatestImage() } catch (_: Throwable) { null } ?: return
         if (!isProcessingFrame.compareAndSet(false, true)) {
@@ -922,18 +1046,18 @@ class BistaCinemaController private constructor(private val appContext: Context)
             val tsNs = image.timestamp
             val meta = lookupMeta(tsNs)
 
-            // Update Vulkan RAW WB/CCM from live CaptureResult before dispatch!
             if (meta != null) {
                 pushEngineParamsLocked(meta)
             }
 
             if (h != 0L && image.planes.isNotEmpty()) {
                 val plane = image.planes[0]
+                val directBuf = ensureDirectRawCopy(plane.buffer)
                 val skewNs = meta?.skewNs ?: _config.value.lens.defaultRsSkewNs
                 val expNs = meta?.exposureNs ?: 16_000_000L
                 val tel = BistaNativeBridge.engineProcessRaw16Buffer(
                     h,
-                    plane.buffer,
+                    directBuf,
                     plane.rowStride,
                     image.width,
                     image.height,
@@ -944,11 +1068,11 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 onFrameProcessedTelemetry(tsNs, skewNs, meta, tel)
             }
 
-            // If user triggered Silent DNG Snap during Live RAW mode, save this exact RAW frame cleanly!
             if (pendingLiveRawDngSnap.compareAndSet(true, false)) {
                 val cc = activeCharacteristics
                 val res = meta?.result
                 if (cc != null && res != null) {
+                    if (image.planes.isNotEmpty()) image.planes[0].buffer.rewind()
                     saveDngSync(image, cc, res)
                 }
             }
@@ -977,20 +1101,35 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
     }
 
+    private fun computeExifOrientation(): Int {
+        val roll = _telemetry.value.horizonRollDeg
+        return when {
+            roll in -135f..-45f -> ExifInterface.ORIENTATION_ROTATE_90
+            roll in 45f..135f -> ExifInterface.ORIENTATION_ROTATE_270
+            roll > 135f || roll < -135f -> ExifInterface.ORIENTATION_ROTATE_180
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+    }
+
     private fun saveDngSync(image: Image, cc: CameraCharacteristics, result: TotalCaptureResult) {
+        var insertedUri: android.net.Uri? = null
         try {
-            val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-            val filename = "BISTA_RAW_${actualCameraId}_$ts.dng"
+            val nowMs = System.currentTimeMillis()
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMs))
+            val filename = "BISTA_RAW_cam${actualCameraId}_$ts.dng"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BISTA")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = appContext.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return
+            insertedUri = uri
             appContext.contentResolver.openOutputStream(uri)?.use { os ->
                 DngCreator(cc, result).use { creator ->
+                    creator.setOrientation(computeExifOrientation())
                     creator.writeImage(os, image)
                 }
             }
@@ -1001,13 +1140,17 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 it.copy(
                     dngSnapCount = cnt,
                     lastSavedMedia = filename,
-                    statusBanner = "Silent DNG saved ($filename)"
+                    lastSavedUri = uri.toString(),
+                    statusBanner = "無音DNG保存: $filename"
                 )
             }
             Log.i(TAG, "Saved zero-sound full-res DNG: $filename (${image.width}x${image.height})")
         } catch (e: Exception) {
+            if (insertedUri != null) {
+                try { appContext.contentResolver.delete(insertedUri, null, null) } catch (_: Throwable) {}
+            }
             Log.e(TAG, "saveDngSync error: ${e.message}")
-            _telemetry.update { it.copy(lastError = "DNG save failed: ${e.message}") }
+            _telemetry.update { it.copy(lastError = "DNG保存失敗: ${e.message}") }
         }
     }
 
@@ -1029,7 +1172,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
         }
 
         val nowMs = SystemClock.elapsedRealtime()
-        if (nowMs - lastHudPushMs < 100L) return // Smooth 10 Hz HUD updates (zero UI thrashing!)
+        if (nowMs - lastHudPushMs < 100L) return
         lastHudPushMs = nowMs
 
         val spanSec = (tsNs - fpsWindowStartNs).coerceAtLeast(1L) / 1e9
@@ -1046,6 +1189,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
 
         val therm = powerManager?.currentThermalStatus ?: 0
         val headroom = try { powerManager?.getThermalHeadroom(10) ?: -1f } catch (_: Throwable) { -1f }
+        val h = engineHandle
+        val encFrames = if (h != 0L && recorder.state == BistaCinemaRecorder.State.RECORDING) {
+            try { BistaNativeBridge.engineGetEncoderFramesPresented(h) } catch (_: Throwable) { 0L }
+        } else _telemetry.value.encoderFramesPresented
 
         _telemetry.update {
             it.copy(
@@ -1055,6 +1202,7 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 preRecordBufferedSec = recorder.preRecordBufferedSec(),
                 recordingElapsedMs = recorder.recordingElapsedMs(),
                 recordedFrames = recorder.recordedFramesCount(),
+                encoderFramesPresented = encFrames,
                 screenOffFrames = screenOffFrameCounter.get(),
                 measuredFps = fps,
                 gpuMs = tel.getOrElse(0) { 0f },
@@ -1084,13 +1232,17 @@ class BistaCinemaController private constructor(private val appContext: Context)
         if (activeInputIsHlg) flags = flags or 8
         if (cfg.lens.isFront) flags = flags or 16
 
+        // In Auto Exposure mode, hardware CONTROL_AE_EXPOSURE_COMPENSATION handles EV cleanly,
+        // so shader EV gain stays 0.0 (avoiding double-EV amplification!).
+        val shaderEv = if (cfg.autoExposure || isHighSpeedActive) 0.0f else cfg.evComp
+
         val floats = FloatArray(22)
         floats[0] = cfg.zoomFactor
         floats[1] = cfg.lens.defaultFocalNorm
         floats[2] = if (cfg.lens == BistaLens.FRONT_4K || cfg.zoomFactor > 1.2f) 0.35f else 0.0f
         floats[3] = cfg.peakingStrength
         floats[4] = cfg.zebraThreshold
-        floats[5] = cfg.evComp
+        floats[5] = shaderEv
         floats[6] = cfg.wbTemp
         floats[7] = cfg.wbTint
         floats[8] = activeBlackLevel
@@ -1157,11 +1309,26 @@ class BistaCinemaController private constructor(private val appContext: Context)
         return sizes.maxByOrNull { it.width * it.height } ?: sizes[0]
     }
 
-    private fun pickBestStreamSize(sizes: Array<Size>?, targetW: Int, targetH: Int): Size {
+    private fun pickBestStreamSize(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        format: Int,
+        sizes: Array<Size>?,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int
+    ): Size {
         if (sizes == null || sizes.isEmpty()) return Size(1920, 1080)
-        // Exact match first (e.g., 3840x2160 on Rear Main)
+        // Exact match first (e.g. 3840x2160 on Rear Main — verified 57-60fps on POCO F7!)
         sizes.firstOrNull { it.width == targetW && it.height == targetH }?.let { return it }
-        // Otherwise pick highest resolution up to targetW (e.g., 2592x1944 on Front OV20B -> 1.5x TAA-SR 4K!)
+        // Prefer sizes that meet target FPS frame duration budget when scaling
+        val maxDurNs = if (targetFps >= 55) 18_500_000L else 35_000_000L
+        val fastEnough = sizes.filter { sz ->
+            sz.width <= targetW && sz.height <= targetH &&
+                (try { map.getOutputMinFrameDuration(format, sz) } catch (_: Throwable) { 0L }) <= maxDurNs
+        }
+        if (fastEnough.isNotEmpty()) {
+            return fastEnough.maxByOrNull { it.width * it.height }!!
+        }
         val underOrEqual = sizes.filter { it.width <= targetW && it.height <= targetH }
         return underOrEqual.maxByOrNull { it.width * it.height }
             ?: sizes.maxByOrNull { it.width * it.height }
@@ -1181,6 +1348,15 @@ class BistaCinemaController private constructor(private val appContext: Context)
     private fun closeCameraLocked() {
         openGeneration++
         isOpeningCamera = false
+        isHighSpeedActive = false
+        activeHfrRange = null
+        currentActiveAfRegion = null
+        fpsWindowStartNs = 0L
+        fpsWindowCount = 0
+        synchronized(metaLock) {
+            metaRing.clear()
+            latestMeta = null
+        }
         try { captureSession?.stopRepeating() } catch (_: Throwable) {}
         try { captureSession?.close() } catch (_: Throwable) {}
         try { cameraDevice?.close() } catch (_: Throwable) {}
@@ -1208,7 +1384,8 @@ class BistaCinemaController private constructor(private val appContext: Context)
                 isRecording = false,
                 isPreRecordArmed = false,
                 preRecordBufferedSec = 0f,
-                recordingElapsedMs = 0L
+                recordingElapsedMs = 0L,
+                audioDb = -60f
             )
         }
     }

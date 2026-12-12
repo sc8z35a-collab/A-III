@@ -25,12 +25,14 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.bista.cinema.BistaCinemaController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -54,11 +56,16 @@ data class FgsCaptureTelemetry(
  *  2) Phase 1 Real Cinema Mode: keeps full-resolution 4K60 / RAW16 / HFR stabilized MP4 video
  *     recording + Silent DNG snapping alive continuously while the screen is OFF or user switches apps.
  *
- * Always presents Android's official persistent notification & OS camera/mic privacy indicator.
+ * Zero-Bug Hardened:
+ *  - Guards cinema startup against premature ticker shutdown
+ *  - Runs stopRecording() off the Main Thread (zero ANR!) with idempotent AtomicBoolean guard
+ *  - Provides clickable contentIntent back to MainActivity
+ *  - Handles null intent & START_NOT_STICKY safely
  */
 class BistaCaptureForegroundService : Service() {
 
     companion object {
+        private const val TAG = "BistaCaptureFgs"
         const val CHANNEL_ID = "bista_apex_capture_fgs"
         const val NOTIFICATION_ID = 1701
 
@@ -80,10 +87,13 @@ class BistaCaptureForegroundService : Service() {
     private enum class Mode { NONE, LAB_BENCH, CINEMA_REC }
 
     @Volatile private var activeMode = Mode.NONE
+    private val cinemaStarting = AtomicBoolean(false)
+    private val cinemaStopping = AtomicBoolean(false)
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private val sessionExecutor = Executors.newSingleThreadExecutor()
+    private val stopExecutor = Executors.newSingleThreadExecutor()
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -121,6 +131,10 @@ class BistaCaptureForegroundService : Service() {
                     }
                 }
                 Mode.CINEMA_REC -> {
+                    if (cinemaStarting.get()) {
+                        cameraHandler?.postDelayed(this, 500L)
+                        return
+                    }
                     val ctrl = BistaCinemaController.getInstance(applicationContext)
                     if (ctrl.telemetry.value.isRecording) {
                         pushCinemaNotification()
@@ -149,16 +163,24 @@ class BistaCaptureForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        val action = intent?.action
+        if (action == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (action) {
             // ===== Phase 1 Cinema Background / Screen-Off Recording =====
             ACTION_START_CINEMA_REC -> {
                 startCinemaForegroundSession()
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_CINEMA_SILENT_DNG -> {
-                BistaCinemaController.getInstance(applicationContext).captureSilentDng()
-                pushCinemaNotification()
-                return START_STICKY
+                if (activeMode == Mode.CINEMA_REC) {
+                    BistaCinemaController.getInstance(applicationContext).captureSilentDng()
+                    pushCinemaNotification()
+                }
+                return START_NOT_STICKY
             }
             ACTION_STOP_CINEMA_REC -> {
                 stopCinemaFgsAndSelf(stopRecorder = true)
@@ -180,13 +202,24 @@ class BistaCaptureForegroundService : Service() {
                 } else {
                     triggerLabSilentSnapshot()
                 }
-                return START_STICKY
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                activeCameraId = intent.getStringExtra(EXTRA_CAMERA_ID) ?: "0"
+                startLabForegroundSession()
+                return START_NOT_STICKY
             }
             else -> {
-                activeCameraId = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: "0"
-                startLabForegroundSession()
-                return START_STICKY
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep active Cinema screen-off recording running cleanly when user swipes away recents!
+        if (activeMode != Mode.CINEMA_REC) {
+            super.onTaskRemoved(rootIntent)
         }
     }
 
@@ -196,6 +229,9 @@ class BistaCaptureForegroundService : Service() {
 
     private fun startCinemaForegroundSession() {
         activeMode = Mode.CINEMA_REC
+        cinemaStopping.set(false)
+        cinemaStarting.set(true)
+
         val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val fgsType = if (hasMic) {
@@ -204,13 +240,21 @@ class BistaCaptureForegroundService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         }
 
-        val notification = buildCinemaNotification("Starting BISTA Cinema background recorder...")
-        startForeground(NOTIFICATION_ID, notification, fgsType)
+        val notification = buildCinemaNotification("BISTA Cinema 録画エンコーダ起動中...")
+        try {
+            startForeground(NOTIFICATION_ID, notification, fgsType)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground failed: ${t.message}")
+            cinemaStarting.set(false)
+            activeMode = Mode.NONE
+            stopSelf()
+            return
+        }
 
         val pm = getSystemService(PowerManager::class.java)
         if (wakeLock == null) {
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BISTA:CinemaScreenOffRec")?.apply {
-                acquire(4 * 60 * 60 * 1000L) // Up to 4 hours continuous screen-off recording
+                acquire(4 * 60 * 60 * 1000L)
             }
         }
 
@@ -220,21 +264,21 @@ class BistaCaptureForegroundService : Service() {
         }
 
         val ctrl = BistaCinemaController.getInstance(applicationContext)
-        if (!ctrl.telemetry.value.isRecording) {
-            cameraHandler?.post {
-                val ok = ctrl.startRecording()
-                if (!ok) {
-                    stopCinemaFgsAndSelf(stopRecorder = false)
-                } else {
-                    pushCinemaNotification()
-                }
+        cameraHandler?.removeCallbacks(ticker)
+        cameraHandler?.post {
+            val ok = if (ctrl.telemetry.value.isRecording) true else ctrl.startRecording()
+            cinemaStarting.set(false)
+            if (!ok) {
+                stopCinemaFgsAndSelf(stopRecorder = false)
+            } else {
+                pushCinemaNotification()
+                cameraHandler?.postDelayed(ticker, 1000L)
             }
         }
-        cameraHandler?.removeCallbacks(ticker)
-        cameraHandler?.postDelayed(ticker, 1000L)
     }
 
     private fun pushCinemaNotification() {
+        if (activeMode != Mode.CINEMA_REC) return
         val ctrl = BistaCinemaController.getInstance(applicationContext)
         val cfg = ctrl.config.value
         val tel = ctrl.telemetry.value
@@ -242,34 +286,53 @@ class BistaCaptureForegroundService : Service() {
         val mm = sec / 60L
         val ss = sec % 60L
         val screenTag = if (isScreenOn) "ON" else "OFF"
-        val text = "REC %02d:%02d | %s %s %dM | %.1ffps GPU %.1fms | Off:%df | DNG:%d | Scr:%s | Th:%d".format(
+        val text = "REC %02d:%02d | %s %s %dM | %.1ffps | %df (Off:%df) | DNG:%d | Scr:%s | T%d".format(
             mm, ss, cfg.mode.shortLabel, cfg.colorMode.label, cfg.bitrateMbps,
-            tel.measuredFps, tel.gpuMs, tel.screenOffFrames, tel.dngSnapCount, screenTag, tel.thermalStatus
+            tel.measuredFps, tel.recordedFrames, tel.screenOffFrames, tel.dngSnapCount, screenTag, tel.thermalStatus
         )
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildCinemaNotification(text))
     }
 
     private fun stopCinemaFgsAndSelf(stopRecorder: Boolean) {
+        if (!cinemaStopping.compareAndSet(false, true)) return
         activeMode = Mode.NONE
+        cinemaStarting.set(false)
         cameraHandler?.removeCallbacks(ticker)
-        if (stopRecorder) {
-            BistaCinemaController.getInstance(applicationContext).stopRecording()
+
+        // Execute recorder.stopRecording() off the Main Thread to avoid ANR during MP4 flush!
+        stopExecutor.execute {
+            if (stopRecorder) {
+                try {
+                    BistaCinemaController.getInstance(applicationContext).stopRecording()
+                } catch (t: Throwable) {
+                    Log.e(TAG, "stopRecording error in FGS: ${t.message}")
+                }
+            }
+            try { cameraThread?.quitSafely() } catch (_: Throwable) {}
+            cameraThread = null
+            cameraHandler = null
+
+            try {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            } catch (_: Throwable) {}
+            wakeLock = null
+
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            cinemaStopping.set(false)
         }
-        try { cameraThread?.quitSafely() } catch (_: Throwable) {}
-        cameraThread = null
-        cameraHandler = null
-
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Throwable) {}
-        wakeLock = null
-
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     private fun buildCinemaNotification(contentText: String): Notification {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val contentPi = launchIntent?.let {
+            PendingIntent.getActivity(
+                this, 9, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
         val dngIntent = Intent(this, BistaCaptureForegroundService::class.java).apply {
             action = ACTION_CINEMA_SILENT_DNG
         }
@@ -283,14 +346,17 @@ class BistaCaptureForegroundService : Service() {
             this, 11, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("BISTA Cinema — Background REC Active")
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("BISTA Cinema — バックグラウンド録画中")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "Silent DNG", dngPi).build())
-            .addAction(Notification.Action.Builder(null, "Stop & Save", stopPi).build())
-            .build()
+            .addAction(Notification.Action.Builder(null, "無音DNG", dngPi).build())
+            .addAction(Notification.Action.Builder(null, "停止して保存", stopPi).build())
+        if (contentPi != null) {
+            builder.setContentIntent(contentPi)
+        }
+        return builder.build()
     }
 
     // =========================================================================
@@ -467,11 +533,13 @@ class BistaCaptureForegroundService : Service() {
     override fun onDestroy() {
         try { unregisterReceiver(screenReceiver) } catch (_: Throwable) {}
         if (activeMode == Mode.CINEMA_REC) {
-            stopCinemaFgsAndSelf(stopRecorder = true)
+            BistaCinemaController.getInstance(applicationContext).stopRecording()
+            activeMode = Mode.NONE
         } else if (_telemetry.value.isRunning) {
             stopLabCaptureAndSelf()
         }
         sessionExecutor.shutdownNow()
+        stopExecutor.shutdown()
         super.onDestroy()
     }
 

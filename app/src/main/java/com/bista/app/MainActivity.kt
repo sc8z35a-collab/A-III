@@ -3,7 +3,11 @@ package com.bista.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
+import android.view.Surface
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -64,32 +69,28 @@ class MainActivity : ComponentActivity() {
         val granted = hasAllPermissions()
         permissionsGranted.value = granted
         if (granted && !showLabTab && lastCrashReport == null) {
+            syncDisplayRotation()
             cinemaViewModel.startCamera()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Install crash guard FIRST so any uncaught exception or native stage is captured
         BistaCrashGuard.install(this)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Enforce silent UI: disable view sound effects on the root decor view
         window.decorView.isSoundEffectsEnabled = false
 
-        // Check if previous run left an uncaught crash report (or stuck native breadcrumb)
         val savedCrash = BistaCrashGuard.readLastCrash(this)
         val prevStage = BistaCrashGuard.readNativeStage(this)
+        val healthyStages = setOf("7:engine_ready", "18:frame_ok", "18:yuv_frame_ok", "99:clean_shutdown")
         if (!savedCrash.isNullOrBlank()) {
             lastCrashReport = savedCrash
-        } else if (!prevStage.isNullOrBlank() &&
-            prevStage != "7:engine_ready" &&
-            prevStage != "18:yuv_frame_ok"
-        ) {
+        } else if (!prevStage.isNullOrBlank() && prevStage !in healthyStages) {
             lastCrashReport = "前回のネイティブ実行が途中ステージで終了しました。\nLast Native Stage: $prevStage\n\n(Vulkan / EGL / Camera2 初期化診断ログ)"
         }
 
-        // Configure native breadcrumb diagnostic path before starting engine
         cinemaViewModel.setNativeDiagnosticPath(BistaCrashGuard.nativeStagePath(this))
+        syncDisplayRotation()
         permissionsGranted.value = hasAllPermissions()
 
         setContent {
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
                             lastCrashReport = null
                             showLabTab = false
                             if (permissionsGranted.value) {
+                                syncDisplayRotation()
                                 cinemaViewModel.startCamera()
                             }
                         },
@@ -130,6 +132,7 @@ class MainActivity : ComponentActivity() {
                             cinemaViewModel.forceStopCamera()
                             showLabTab = true
                         },
+                        onOpenMediaUri = { uriStr -> openSavedMediaUri(uriStr) },
                         onSetWindowMaxBrightness = { setMaxBrightness(it) }
                     )
                 } else {
@@ -153,6 +156,7 @@ class MainActivity : ComponentActivity() {
                                     .clickable {
                                         showLabTab = false
                                         if (permissionsGranted.value) {
+                                            syncDisplayRotation()
                                             cinemaViewModel.startCamera()
                                         }
                                     }
@@ -200,8 +204,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncDisplayRotation()
+    }
+
     override fun onResume() {
         super.onResume()
+        syncDisplayRotation()
         permissionsGranted.value = hasAllPermissions()
         if (permissionsGranted.value && !showLabTab && lastCrashReport == null) {
             cinemaViewModel.startCamera()
@@ -210,8 +220,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        setMaxBrightness(false)
         if (!showLabTab) {
             cinemaViewModel.pauseCameraIfNotRecording()
+        }
+    }
+
+    private fun syncDisplayRotation() {
+        val rotDeg = when (display.rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        cinemaViewModel.setDisplayRotation(rotDeg)
+    }
+
+    private fun openSavedMediaUri(uriStr: String) {
+        try {
+            val uri = Uri.parse(uriStr)
+            val mime = contentResolver.getType(uri) ?: if (uriStr.contains("video")) "video/mp4" else "image/*"
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(viewIntent)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "ギャラリーで開けませんでした: ${t.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -240,6 +275,7 @@ private fun CrashDiagnosticRecoveryScreen(
             .fillMaxSize()
             .background(Color.Black)
             .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(16.dp)
     ) {
         Text(

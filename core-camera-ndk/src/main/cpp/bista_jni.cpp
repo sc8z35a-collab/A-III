@@ -332,4 +332,25 @@ Java_com_bista_camera_ndk_BistaNativeBridge_engineCopyWaveformScope(
     return JNI_TRUE;
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_bista_camera_ndk_BistaNativeBridge_engineGetDiagnostics(
+    JNIEnv* env,
+    jobject,
+    jlong handle) {
+    auto* eng = reinterpret_cast<bista::BistaVulkanEngine*>(handle);
+    if (!eng) return toJString(env, "ENGINE_NULL");
+    return toJString(env, eng->diagnosticsSummary());
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_bista_camera_ndk_BistaNativeBridge_engineGetEncoderFramesPresented(
+    JNIEnv*,
+    jobject,
+    jlong handle) {
+    auto* eng = reinterpret_cast<bista::BistaVulkanEngine*>(handle);
+    if (!eng) return 0L;
+    return static_cast<jlong>(eng->encoderFramesPresented());
+}
+
 } // extern "C"
+

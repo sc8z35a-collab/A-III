@@ -1,7 +1,6 @@
 #include "bista_hypergimbal.h"
 
 #include <android/log.h>
-#include <android/looper.h>
 #include <android/sensor.h>
 
 #include <algorithm>
@@ -17,6 +16,7 @@ namespace bista {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr float kMaxGyroRadPerSec = 25.0f;
 
 void mat3Mul(const float a[9], const float b[9], float out[9]) {
     for (int r = 0; r < 3; ++r) {
@@ -37,14 +37,26 @@ void mat3Transpose(const float a[9], float out[9]) {
     }
 }
 
-// Transform device IMU coordinates (+X right, +Y up, +Z out of screen) into
-// right-handed camera sensor coordinates (+u right along sensor width, +v down along sensor height, +z optical axis).
+// Right-handed (det = +1) device IMU (+X right, +Y up, +Z out of screen) ->
+// camera sensor (+u right along sensor width, +v down along sensor height, +z optical axis).
 void getDeviceToSensorBasis(bool isFront, int32_t sensorOrientationDeg, float M[9]) {
-    // Default POCO F7 verified:
-    // Rear (90 deg): u = -Y, v = -X, z = -Z
-    // Front (270 deg): u = +Y, v = -X, z = +Z
+    const int32_t orient = ((sensorOrientationDeg % 360) + 360) % 360;
     if (!isFront) {
-        if (sensorOrientationDeg == 270) {
+        if (orient == 0) {
+            const float m[9] = {
+                 1.0f,  0.0f,  0.0f,
+                 0.0f, -1.0f,  0.0f,
+                 0.0f,  0.0f, -1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        } else if (orient == 180) {
+            const float m[9] = {
+                -1.0f,  0.0f,  0.0f,
+                 0.0f,  1.0f,  0.0f,
+                 0.0f,  0.0f, -1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        } else if (orient == 270) {
             const float m[9] = {
                  0.0f,  1.0f,  0.0f,
                  1.0f,  0.0f,  0.0f,
@@ -52,7 +64,7 @@ void getDeviceToSensorBasis(bool isFront, int32_t sensorOrientationDeg, float M[
             };
             std::memcpy(M, m, sizeof(m));
         } else {
-            // Standard 90 deg Rear Main (IMX882) & Ultra-Wide (OV08F)
+            // Standard 90 deg Rear Main (IMX882) & Ultra-Wide (OV08F) on POCO F7
             const float m[9] = {
                  0.0f, -1.0f,  0.0f,
                 -1.0f,  0.0f,  0.0f,
@@ -61,19 +73,45 @@ void getDeviceToSensorBasis(bool isFront, int32_t sensorOrientationDeg, float M[
             std::memcpy(M, m, sizeof(m));
         }
     } else {
-        // Front OV20B (270 deg): optical axis is +Z (towards user)
-        const float m[9] = {
-             0.0f,  1.0f,  0.0f,
-            -1.0f,  0.0f,  0.0f,
-             0.0f,  0.0f,  1.0f
-        };
-        std::memcpy(M, m, sizeof(m));
+        // Front camera (optical axis +Z toward user)
+        if (orient == 90) {
+            const float m[9] = {
+                 0.0f, -1.0f,  0.0f,
+                 1.0f,  0.0f,  0.0f,
+                 0.0f,  0.0f,  1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        } else if (orient == 0) {
+            const float m[9] = {
+                -1.0f,  0.0f,  0.0f,
+                 0.0f, -1.0f,  0.0f,
+                 0.0f,  0.0f,  1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        } else if (orient == 180) {
+            const float m[9] = {
+                 1.0f,  0.0f,  0.0f,
+                 0.0f,  1.0f,  0.0f,
+                 0.0f,  0.0f,  1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        } else {
+            // Standard 270 deg Front OV20B on POCO F7
+            const float m[9] = {
+                 0.0f,  1.0f,  0.0f,
+                -1.0f,  0.0f,  0.0f,
+                 0.0f,  0.0f,  1.0f
+            };
+            std::memcpy(M, m, sizeof(m));
+        }
     }
 }
 
 } // namespace
 
-BistaHyperGimbal::BistaHyperGimbal() = default;
+BistaHyperGimbal::BistaHyperGimbal() {
+    frameSlice_.reserve(256);
+}
 
 BistaHyperGimbal::~BistaHyperGimbal() {
     stop();
@@ -81,12 +119,25 @@ BistaHyperGimbal::~BistaHyperGimbal() {
 
 void BistaHyperGimbal::start() {
     if (running_.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lock(ringMu_);
+        writeIdx_ = 0;
+        count_ = 0;
+        measuredGyroHz_ = 0.0f;
+        hasAccelSample_ = false;
+    }
     resetFilter();
     imuThread_ = std::thread(&BistaHyperGimbal::imuThreadMain, this);
 }
 
 void BistaHyperGimbal::stop() {
     if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lock(looperMu_);
+        if (imuLooper_) {
+            ALooper_wake(imuLooper_);
+        }
+    }
     if (imuThread_.joinable()) {
         imuThread_.join();
     }
@@ -94,6 +145,7 @@ void BistaHyperGimbal::stop() {
 
 void BistaHyperGimbal::resetFilter() {
     hasFilterState_ = false;
+    hasHorizonInit_ = false;
     prevMidTsNs_ = 0;
     qRaw_ = {1.0f, 0.0f, 0.0f, 0.0f};
     qSmooth_ = {1.0f, 0.0f, 0.0f, 0.0f};
@@ -117,9 +169,24 @@ void BistaHyperGimbal::imuThreadMain() {
     const ASensor* accel = ASensorManager_getDefaultSensor(mgr, ASENSOR_TYPE_ACCELEROMETER);
 
     ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    if (!looper) {
+        HG_LOGE("ALooper_prepare failed");
+        return;
+    }
+    ALooper_acquire(looper);
+    {
+        std::lock_guard<std::mutex> lock(looperMu_);
+        imuLooper_ = looper;
+    }
+
     ASensorEventQueue* queue = ASensorManager_createEventQueue(mgr, looper, 1, nullptr, nullptr);
     if (!queue) {
         HG_LOGE("ASensorManager_createEventQueue failed");
+        {
+            std::lock_guard<std::mutex> lock(looperMu_);
+            imuLooper_ = nullptr;
+        }
+        ALooper_release(looper);
         return;
     }
 
@@ -137,35 +204,60 @@ void BistaHyperGimbal::imuThreadMain() {
     }
 
     float lastAx = 0.0f, lastAy = 9.81f, lastAz = 0.0f;
+    bool gotFirstAccel = false;
     int64_t rateWindowStartNs = 0;
     int32_t rateWindowCount = 0;
 
     ASensorEvent events[64];
     while (running_.load(std::memory_order_relaxed)) {
-        ALooper_pollOnce(8, nullptr, nullptr, nullptr);
+        ALooper_pollOnce(12, nullptr, nullptr, nullptr);
+        if (!running_.load(std::memory_order_relaxed)) break;
+
         ssize_t n = 0;
         while ((n = ASensorEventQueue_getEvents(queue, events, 64)) > 0) {
             std::lock_guard<std::mutex> lock(ringMu_);
             for (ssize_t i = 0; i < n; ++i) {
                 const auto& ev = events[i];
                 if (ev.type == ASENSOR_TYPE_ACCELEROMETER) {
-                    // Low-pass filter gravity vector
-                    constexpr float a = 0.12f;
-                    lastAx = lastAx * (1.0f - a) + ev.acceleration.x * a;
-                    lastAy = lastAy * (1.0f - a) + ev.acceleration.y * a;
-                    lastAz = lastAz * (1.0f - a) + ev.acceleration.z * a;
+                    const float ax = ev.acceleration.x;
+                    const float ay = ev.acceleration.y;
+                    const float az = ev.acceleration.z;
+                    if (std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az)) {
+                        if (!gotFirstAccel) {
+                            lastAx = ax;
+                            lastAy = ay;
+                            lastAz = az;
+                            gotFirstAccel = true;
+                            hasAccelSample_ = true;
+                        } else {
+                            constexpr float a = 0.14f;
+                            lastAx = lastAx * (1.0f - a) + ax * a;
+                            lastAy = lastAy * (1.0f - a) + ay * a;
+                            lastAz = lastAz * (1.0f - a) + az * a;
+                        }
+                    }
                 } else if (ev.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED || ev.type == ASENSOR_TYPE_GYROSCOPE) {
+                    float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+                    if (ev.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED) {
+                        wx = ev.uncalibrated_gyro.x_uncalib - ev.uncalibrated_gyro.x_bias;
+                        wy = ev.uncalibrated_gyro.y_uncalib - ev.uncalibrated_gyro.y_bias;
+                        wz = ev.uncalibrated_gyro.z_uncalib - ev.uncalibrated_gyro.z_bias;
+                    } else {
+                        wx = ev.vector.x;
+                        wy = ev.vector.y;
+                        wz = ev.vector.z;
+                    }
+                    // Reject corrupted/NaN sensor glitches before entering ring buffer
+                    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) continue;
+                    wx = std::clamp(wx, -kMaxGyroRadPerSec, kMaxGyroRadPerSec);
+                    wy = std::clamp(wy, -kMaxGyroRadPerSec, kMaxGyroRadPerSec);
+                    wz = std::clamp(wz, -kMaxGyroRadPerSec, kMaxGyroRadPerSec);
+
                     ImuSample s{};
                     s.tsNs = ev.timestamp;
-                    if (ev.type == ASENSOR_TYPE_GYROSCOPE_UNCALIBRATED) {
-                        s.wx = ev.uncalibrated_gyro.x_uncalib - ev.uncalibrated_gyro.x_bias;
-                        s.wy = ev.uncalibrated_gyro.y_uncalib - ev.uncalibrated_gyro.y_bias;
-                        s.wz = ev.uncalibrated_gyro.z_uncalib - ev.uncalibrated_gyro.z_bias;
-                    } else {
-                        s.wx = ev.vector.x;
-                        s.wy = ev.vector.y;
-                        s.wz = ev.vector.z;
-                    }
+                    s.wx = wx;
+                    s.wy = wy;
+                    s.wz = wz;
                     s.ax = lastAx;
                     s.ay = lastAy;
                     s.az = lastAz;
@@ -180,7 +272,7 @@ void BistaHyperGimbal::imuThreadMain() {
                     } else {
                         rateWindowCount++;
                         int64_t dt = ev.timestamp - rateWindowStartNs;
-                        if (dt >= 500000000LL) { // 0.5s window
+                        if (dt >= 500000000LL) {
                             measuredGyroHz_ = static_cast<float>(rateWindowCount) * 1e9f / static_cast<float>(dt);
                             rateWindowStartNs = ev.timestamp;
                             rateWindowCount = 0;
@@ -194,11 +286,17 @@ void BistaHyperGimbal::imuThreadMain() {
     if (gyro) ASensorEventQueue_disableSensor(queue, gyro);
     if (accel) ASensorEventQueue_disableSensor(queue, accel);
     ASensorManager_destroyEventQueue(mgr, queue);
+
+    {
+        std::lock_guard<std::mutex> lock(looperMu_);
+        imuLooper_ = nullptr;
+    }
+    ALooper_release(looper);
 }
 
 Quat BistaHyperGimbal::qNormalize(const Quat& q) {
     float norm = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
-    if (norm < 1e-8f) return {1.0f, 0.0f, 0.0f, 0.0f};
+    if (!std::isfinite(norm) || norm < 1e-8f) return {1.0f, 0.0f, 0.0f, 0.0f};
     float inv = 1.0f / norm;
     return {q.w * inv, q.x * inv, q.y * inv, q.z * inv};
 }
@@ -240,6 +338,7 @@ Quat BistaHyperGimbal::qSlerp(const Quat& a, const Quat& bIn, float t) {
     float theta0 = std::acos(std::clamp(dot, -1.0f, 1.0f));
     float theta = theta0 * t;
     float sinTheta0 = std::sin(theta0);
+    if (std::fabs(sinTheta0) < 1e-6f) return a;
     float s0 = std::cos(theta) - dot * std::sin(theta) / sinTheta0;
     float s1 = std::sin(theta) / sinTheta0;
     return qNormalize({
@@ -268,43 +367,70 @@ void BistaHyperGimbal::qToMat3RowMajor(const Quat& q, float m[9]) {
     m[8] = 1.0f - 2.0f * (xx + yy);
 }
 
-Quat BistaHyperGimbal::integrateRange(int64_t tStartNs, int64_t tEndNs) const {
-    if (tStartNs == tEndNs) return {1.0f, 0.0f, 0.0f, 0.0f};
+void BistaHyperGimbal::snapshotWindow(
+    int64_t loNs, int64_t hiNs, float& outGyroHz, float& gx, float& gy, float& gz) {
+    frameSlice_.clear();
+    gx = 0.0f; gy = 9.81f; gz = 0.0f;
+
+    std::lock_guard<std::mutex> lock(ringMu_);
+    outGyroHz = measuredGyroHz_;
+    if (count_ == 0) return;
+
+    // Reverse-walk from newest sample to extract only the window [loNs - 8ms, hiNs + 8ms]
+    const int64_t padLo = loNs - 8000000LL;
+    const int64_t padHi = hiNs + 8000000LL;
+    const int64_t targetMid = (loNs + hiNs) / 2;
+
+    size_t bestGravIdx = (writeIdx_ + kRingSize - 1) % kRingSize;
+    int64_t bestGravDiff = INT64_MAX;
+
+    for (size_t step = 0; step < count_; ++step) {
+        size_t idx = (writeIdx_ + kRingSize - 1 - step) % kRingSize;
+        const auto& s = ring_[idx];
+        int64_t diff = std::llabs(s.tsNs - targetMid);
+        if (diff < bestGravDiff) {
+            bestGravDiff = diff;
+            bestGravIdx = idx;
+        }
+        if (s.tsNs <= padHi && s.tsNs >= padLo) {
+            frameSlice_.push_back(s);
+        }
+        if (s.tsNs < padLo && diff > bestGravDiff) {
+            break; // Ring is monotonic in timestamp; done scanning!
+        }
+    }
+
+    gx = ring_[bestGravIdx].ax;
+    gy = ring_[bestGravIdx].ay;
+    gz = ring_[bestGravIdx].az;
+
+    // Reverse into chronological order
+    std::reverse(frameSlice_.begin(), frameSlice_.end());
+}
+
+Quat BistaHyperGimbal::integrateFromSnapshot(int64_t tStartNs, int64_t tEndNs) const {
+    if (tStartNs == tEndNs || frameSlice_.size() < 2) return {1.0f, 0.0f, 0.0f, 0.0f};
     bool reverse = tEndNs < tStartNs;
     int64_t lo = reverse ? tEndNs : tStartNs;
     int64_t hi = reverse ? tStartNs : tEndNs;
 
-    // Clamp overly long jumps (e.g., first frame or pause)
-    if (hi - lo > 250000000LL) {
-        return {1.0f, 0.0f, 0.0f, 0.0f};
-    }
-
-    std::vector<ImuSample> slice;
-    {
-        std::lock_guard<std::mutex> lock(ringMu_);
-        if (count_ < 2) return {1.0f, 0.0f, 0.0f, 0.0f};
-        slice.reserve(128);
-        size_t startPos = (writeIdx_ + kRingSize - count_) % kRingSize;
-        for (size_t i = 0; i < count_; ++i) {
-            const auto& s = ring_[(startPos + i) % kRingSize];
-            if (s.tsNs >= lo - 5000000LL && s.tsNs <= hi + 5000000LL) {
-                slice.push_back(s);
-            }
-        }
-    }
-
-    if (slice.size() < 2) return {1.0f, 0.0f, 0.0f, 0.0f};
+    if (hi - lo > 250000000LL) return {1.0f, 0.0f, 0.0f, 0.0f};
 
     Quat q{1.0f, 0.0f, 0.0f, 0.0f};
-    for (size_t i = 0; i + 1 < slice.size(); ++i) {
-        int64_t segStart = std::max(lo, slice[i].tsNs);
-        int64_t segEnd = std::min(hi, slice[i + 1].tsNs);
+    for (size_t i = 0; i + 1 < frameSlice_.size(); ++i) {
+        const auto& a = frameSlice_[i];
+        const auto& b = frameSlice_[i + 1];
+        if (b.tsNs <= lo) continue;
+        if (a.tsNs >= hi) break;
+
+        int64_t segStart = std::max(lo, a.tsNs);
+        int64_t segEnd = std::min(hi, b.tsNs);
         if (segEnd <= segStart) continue;
 
         float dt = static_cast<float>(segEnd - segStart) * 1e-9f;
-        float wx = 0.5f * (slice[i].wx + slice[i + 1].wx);
-        float wy = 0.5f * (slice[i].wy + slice[i + 1].wy);
-        float wz = 0.5f * (slice[i].wz + slice[i + 1].wz);
+        float wx = 0.5f * (a.wx + b.wx);
+        float wy = 0.5f * (a.wy + b.wy);
+        float wz = 0.5f * (a.wz + b.wz);
 
         float omega = std::sqrt(wx * wx + wy * wy + wz * wz);
         if (omega > 1e-6f) {
@@ -316,28 +442,6 @@ Quat BistaHyperGimbal::integrateRange(int64_t tStartNs, int64_t tEndNs) const {
     return reverse ? qConj(q) : q;
 }
 
-void BistaHyperGimbal::estimateGravityDevice(int64_t targetTsNs, float& gx, float& gy, float& gz) const {
-    std::lock_guard<std::mutex> lock(ringMu_);
-    if (count_ == 0) {
-        gx = 0.0f; gy = 9.81f; gz = 0.0f;
-        return;
-    }
-    size_t bestIdx = (writeIdx_ + kRingSize - 1) % kRingSize;
-    int64_t bestDiff = INT64_MAX;
-    size_t startPos = (writeIdx_ + kRingSize - count_) % kRingSize;
-    for (size_t i = 0; i < count_; ++i) {
-        size_t idx = (startPos + i) % kRingSize;
-        int64_t diff = std::llabs(ring_[idx].tsNs - targetTsNs);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            bestIdx = idx;
-        }
-    }
-    gx = ring_[bestIdx].ax;
-    gy = ring_[bestIdx].ay;
-    gz = ring_[bestIdx].az;
-}
-
 GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
     int64_t frameStartTsNs,
     int64_t rollingShutterSkewNs,
@@ -347,20 +451,25 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
     int32_t sensorOrientationDeg) {
 
     GimbalFrameResult out{};
-    {
-        std::lock_guard<std::mutex> lock(ringMu_);
-        out.measuredGyroHz = measuredGyroHz_;
-    }
 
-    // Fallback to verified POCO F7 RS skew when metadata omits it
-    if (rollingShutterSkewNs <= 0) {
+    // Clamp metadata to physically valid bounds
+    if (rollingShutterSkewNs <= 0 || rollingShutterSkewNs > 60000000LL) {
         rollingShutterSkewNs = isFrontCamera ? 19440000LL : 26260000LL;
     }
-    const int64_t midTsNs = frameStartTsNs + rollingShutterSkewNs / 2 + exposureNs / 2;
+    exposureNs = std::clamp<int64_t>(exposureNs, 0LL, 1000000000LL);
 
-    // Gravity-derived roll angle for live horizon HUD & 360° Horizon Lock
+    const int64_t firstStripTsNs = frameStartTsNs + exposureNs / 2;
+    const int64_t lastStripTsNs = frameStartTsNs + rollingShutterSkewNs + exposureNs / 2;
+    const int64_t midTsNs = (firstStripTsNs + lastStripTsNs) / 2;
+
+    const int64_t windowLo = (hasFilterState_ && prevMidTsNs_ > 0 && midTsNs > prevMidTsNs_ && (midTsNs - prevMidTsNs_) <= 250000000LL)
+        ? std::min(prevMidTsNs_, firstStripTsNs)
+        : firstStripTsNs;
+    const int64_t windowHi = lastStripTsNs;
+
+    // Single lock acquisition + zero heap allocations for entire frame!
     float gDevX = 0.0f, gDevY = 9.81f, gDevZ = 0.0f;
-    estimateGravityDevice(midTsNs, gDevX, gDevY, gDevZ);
+    snapshotWindow(windowLo, windowHi, out.measuredGyroHz, gDevX, gDevY, gDevZ);
 
     float M_d2s[9], M_s2d[9];
     getDeviceToSensorBasis(isFrontCamera, sensorOrientationDeg, M_d2s);
@@ -370,17 +479,20 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
     float gU = M_d2s[0] * gDevX + M_d2s[1] * gDevY + M_d2s[2] * gDevZ;
     float gV = M_d2s[3] * gDevX + M_d2s[4] * gDevY + M_d2s[5] * gDevZ;
     float gPlaneMag = std::sqrt(gU * gU + gV * gV);
-    // Android accelerometer reports +9.81 along skyward UP; in sensor coords (+u right, +v down),
-    // UP points along -v when upright in standard landscape, so atan2(gU, -gV) == 0° at level horizon.
-    float instHorizonRollRad = smoothHorizonRollRad_;
-    if (gPlaneMag > 2.5f) { // Ignore gimbal lock when pointing straight up/down
-        instHorizonRollRad = std::atan2(gU, -gV);
+
+    if (gPlaneMag > 2.8f) { // Freeze roll smoothly near zenith/nadir gimbal lock
+        float instHorizonRollRad = std::atan2(gU, -gV);
+        if (!hasHorizonInit_) {
+            // Snap immediately to true gravity on first valid frame (zero 0°->90° startup slew!)
+            smoothHorizonRollRad_ = instHorizonRollRad;
+            hasHorizonInit_ = true;
+        } else {
+            float rollDiff = instHorizonRollRad - smoothHorizonRollRad_;
+            while (rollDiff > kPi) rollDiff -= 2.0f * kPi;
+            while (rollDiff < -kPi) rollDiff += 2.0f * kPi;
+            smoothHorizonRollRad_ += rollDiff * 0.22f;
+        }
     }
-    // Shortest-arc unwrap for smooth 360° horizon tracking
-    float rollDiff = instHorizonRollRad - smoothHorizonRollRad_;
-    while (rollDiff > kPi) rollDiff -= 2.0f * kPi;
-    while (rollDiff < -kPi) rollDiff += 2.0f * kPi;
-    smoothHorizonRollRad_ += rollDiff * 0.22f;
     out.horizonRollDeg = smoothHorizonRollRad_ * (180.0f / kPi);
 
     // Integrate attitude from previous frame midpoint
@@ -390,14 +502,13 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
         qRaw_ = {1.0f, 0.0f, 0.0f, 0.0f};
         qSmooth_ = {1.0f, 0.0f, 0.0f, 0.0f};
     } else {
-        Quat dqFrame = integrateRange(prevMidTsNs_, midTsNs);
+        Quat dqFrame = integrateFromSnapshot(prevMidTsNs_, midTsNs);
         qRaw_ = qNormalize(qMul(qRaw_, dqFrame));
         prevMidTsNs_ = midTsNs;
     }
 
-    // Compute smooth virtual gimbal orientation
     float targetCrop = 1.0f;
-    Quat qCorrMid{1.0f, 0.0f, 0.0f, 0.0f}; // Device-frame correction from raw -> virtual
+    Quat qCorrMid{1.0f, 0.0f, 0.0f, 0.0f};
 
     if (mode == GimbalMode::OFF) {
         qSmooth_ = qRaw_;
@@ -405,12 +516,10 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
     } else {
         float slerpAlpha = (mode == GimbalMode::STANDARD) ? 0.18f : 0.075f;
         qSmooth_ = qSlerp(qSmooth_, qRaw_, slerpAlpha);
-        // Correction rotation in device coordinates: bring raw sensor back to smooth virtual pose
         qCorrMid = qNormalize(qMul(qConj(qRaw_), qSmooth_));
 
-        // Measure correction angle to clamp overshoot and adapt crop dynamically
         float corrAngle = 2.0f * std::acos(std::clamp(std::fabs(qCorrMid.w), 0.0f, 1.0f));
-        float maxAngle = (mode == GimbalMode::STANDARD) ? 0.12f : 0.24f; // ~7° / ~14°
+        float maxAngle = (mode == GimbalMode::STANDARD) ? 0.12f : 0.24f;
         if (corrAngle > maxAngle && corrAngle > 1e-5f) {
             float pull = 1.0f - (maxAngle / corrAngle);
             qSmooth_ = qSlerp(qSmooth_, qRaw_, pull);
@@ -418,18 +527,21 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
             corrAngle = maxAngle;
         }
         targetCrop = (mode == GimbalMode::STANDARD)
-            ? (1.04f + corrAngle * 0.40f)
-            : (1.08f + corrAngle * 0.55f);
+            ? (1.04f + corrAngle * 0.45f)
+            : (1.08f + corrAngle * 0.60f);
     }
 
     if (mode == GimbalMode::HORIZON_360) {
-        targetCrop = std::max(targetCrop, 1.24f);
+        // Compute roll-aware inscribed-rectangle margin so corners never expose black borders
+        float absC = std::fabs(std::cos(smoothHorizonRollRad_));
+        float absS = std::fabs(std::sin(smoothHorizonRollRad_));
+        float rollSafeCrop = std::clamp(absC + 1.50f * absS, 1.24f, 1.72f);
+        targetCrop = std::max(targetCrop, rollSafeCrop);
     }
 
     smoothCropScale_ = smoothCropScale_ * 0.85f + targetCrop * 0.15f;
-    out.cropScale = smoothCropScale_;
+    out.cropScale = std::clamp(smoothCropScale_, 1.0f, 2.0f);
 
-    // Optional 360° Horizon Lock rotation around camera optical Z axis
     float R_horizon[9] = {
         1.0f, 0.0f, 0.0f,
         0.0f, 1.0f, 0.0f,
@@ -443,11 +555,9 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
         R_horizon[6] = 0.0f; R_horizon[7] = 0.0f; R_horizon[8] = 1.0f;
     }
 
-    // Build 16 per-scanline correction matrices (cancels rolling shutter skew across entire frame height!)
     for (int s = 0; s < 16; ++s) {
         float R_sensor[9];
         if (mode == GimbalMode::OFF) {
-            // Identity when completely OFF
             std::memset(R_sensor, 0, sizeof(R_sensor));
             R_sensor[0] = R_sensor[4] = R_sensor[8] = 1.0f;
         } else {
@@ -455,14 +565,11 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
                 + static_cast<int64_t>(((static_cast<double>(s) + 0.5) / 16.0) * static_cast<double>(rollingShutterSkewNs))
                 + exposureNs / 2;
 
-            // Gyro delta from mid-frame to this scanline strip
-            Quat dqStrip = integrateRange(midTsNs, stripTsNs);
-            // Total device-frame correction for this scanline: undo scanline RS delta + apply gimbal smooth
+            Quat dqStrip = integrateFromSnapshot(midTsNs, stripTsNs);
             Quat qStripDev = qNormalize(qMul(qConj(dqStrip), qCorrMid));
 
             float R_dev[9], tmp[9], R_cam[9];
             qToMat3RowMajor(qStripDev, R_dev);
-            // Similarity transform to sensor coordinates: R_cam = M_d2s * R_dev * M_s2d
             mat3Mul(M_d2s, R_dev, tmp);
             mat3Mul(tmp, M_s2d, R_cam);
 
@@ -473,7 +580,6 @@ GimbalFrameResult BistaHyperGimbal::computeFrameStrips(
             }
         }
 
-        // Pack 3 rows into 3 vec4s
         float* dst = &out.stripRows[s * 12];
         dst[0] = R_sensor[0]; dst[1] = R_sensor[1]; dst[2] = R_sensor[2]; dst[3] = 0.0f;
         dst[4] = R_sensor[3]; dst[5] = R_sensor[4]; dst[6] = R_sensor[5]; dst[7] = 0.0f;

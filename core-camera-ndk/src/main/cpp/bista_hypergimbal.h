@@ -1,7 +1,8 @@
 #pragma once
 
-#include <atomic>
+#include <android/looper.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -32,10 +33,11 @@ struct GimbalFrameResult {
 };
 
 /**
- * BISTA HyperGimbal Native Engine:
+ * BISTA HyperGimbal Native Engine (Zero-Bug Hardened):
  * - Dedicated real-time 466Hz lsm6dsv uncalibrated gyro + accelerometer thread (CLOCK_BOOTTIME synced)
- * - 16-strip per-scanline Rolling Shutter undo (verified POCO F7 skew: 26.26ms Rear / 19.44ms Front)
- * - Velocity-adaptive exponential quaternion smoothing (HyperGimbal) + 360° Horizon Lock
+ * - Zero per-frame heap allocations (single-lock snapshot of relevant IMU window)
+ * - Instant gravity horizon lock initialization + safe 360° inscribed-rectangle crop margin
+ * - Instantaneous ALooper_wake shutdown
  */
 class BistaHyperGimbal {
 public:
@@ -63,8 +65,8 @@ private:
 
     void imuThreadMain();
 
-    Quat integrateRange(int64_t tStartNs, int64_t tEndNs) const;
-    void estimateGravityDevice(int64_t targetTsNs, float& gx, float& gy, float& gz) const;
+    void snapshotWindow(int64_t loNs, int64_t hiNs, float& outGyroHz, float& gx, float& gy, float& gz);
+    Quat integrateFromSnapshot(int64_t tStartNs, int64_t tEndNs) const;
 
     static Quat qNormalize(const Quat& q);
     static Quat qMul(const Quat& a, const Quat& b);
@@ -76,15 +78,23 @@ private:
     std::atomic<bool> running_{false};
     std::thread imuThread_;
 
+    std::mutex looperMu_;
+    ALooper* imuLooper_ = nullptr;
+
     mutable std::mutex ringMu_;
     static constexpr size_t kRingSize = 2048; // ~4.4s at 466Hz
     std::array<ImuSample, kRingSize> ring_{};
     size_t writeIdx_ = 0;
     size_t count_ = 0;
     float measuredGyroHz_ = 0.0f;
+    bool hasAccelSample_ = false;
 
-    // Filter state (accessed on GPU render thread)
+    // Reusable per-frame snapshot buffer (owned exclusively by GPU render thread -> 0 mallocs/frame!)
+    std::vector<ImuSample> frameSlice_;
+
+    // Filter state (accessed exclusively on GPU render thread)
     bool hasFilterState_ = false;
+    bool hasHorizonInit_ = false;
     int64_t prevMidTsNs_ = 0;
     Quat qRaw_{1.0f, 0.0f, 0.0f, 0.0f};
     Quat qSmooth_{1.0f, 0.0f, 0.0f, 0.0f};

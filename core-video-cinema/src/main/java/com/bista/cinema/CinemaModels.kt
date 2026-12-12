@@ -146,6 +146,13 @@ data class CinemaConfig(
      */
     val effectiveOisOn: Boolean
         get() = lens.supportsOis && oisRequested && !gimbalMode.forceOisOff
+
+    val activeLensLabel: String
+        get() = when {
+            lens == BistaLens.MAIN_1X && zoomFactor > 3.0f -> "4× SR"
+            lens == BistaLens.MAIN_1X && zoomFactor >= 1.5f -> "%.1f× SR".format(zoomFactor)
+            else -> lens.label
+        }
 }
 
 data class CinemaTelemetry(
@@ -155,10 +162,12 @@ data class CinemaTelemetry(
     val preRecordBufferedSec: Float = 0f,
     val recordingElapsedMs: Long = 0L,
     val recordedFrames: Long = 0L,
+    val encoderFramesPresented: Long = 0L,
     val screenOffFrames: Long = 0L,
     val measuredFps: Double = 0.0,
     val gpuMs: Float = 0f,
     val horizonRollDeg: Float = 0f,
+    val displayRotationDeg: Int = 0,
     val gyroHz: Float = 0f,
     val cropScale: Float = 1.0f,
     val avgLuma: Float = 0f,
@@ -171,8 +180,10 @@ data class CinemaTelemetry(
     val thermalHeadroom10s: Float = -1f,
     val activeCodecName: String = "",
     val actualCameraId: String = "0",
+    val engineDiag: String = "",
     val dngSnapCount: Int = 0,
     val lastSavedMedia: String? = null,
+    val lastSavedUri: String? = null,
     val statusBanner: String = "Ready",
     val lastError: String? = null
 )
