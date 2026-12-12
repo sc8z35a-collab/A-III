@@ -37,7 +37,8 @@ std::string runNdkStreamBenchmark(
     int32_t width,
     int32_t height,
     int32_t durationMs,
-    bool fireSilentStill);
+    bool fireSilentStill,
+    int32_t targetFps = 0);
 std::string fireSilentNdkStill(
     const std::string& cameraId,
     int32_t imageFormat,

@@ -11,29 +11,37 @@ if(NOT EXISTS "${GLSLC_EXECUTABLE}")
     find_program(GLSLC_EXECUTABLE glslc REQUIRED)
 endif()
 
-set(SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/bista_isp_bench.comp")
 set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GEN_DIR}")
-set(SHADER_SPV "${GEN_DIR}/bista_isp_bench.spv")
-set(SHADER_HDR "${GEN_DIR}/bista_isp_bench_spv.h")
 
-add_custom_command(
-    OUTPUT "${SHADER_SPV}"
-    COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SHADER_SRC}" -o "${SHADER_SPV}"
-    DEPENDS "${SHADER_SRC}"
-    COMMENT "Compiling bista_isp_bench.comp to Vulkan 1.3 SPIR-V"
-)
+function(bista_compile_shader SHADER_NAME SYMBOL_NAME OUT_HDR_VAR)
+    set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_NAME}.comp")
+    set(SPV "${GEN_DIR}/${SHADER_NAME}.spv")
+    set(HDR "${GEN_DIR}/${SHADER_NAME}_spv.h")
 
-add_custom_command(
-    OUTPUT "${SHADER_HDR}"
-    COMMAND "${CMAKE_COMMAND}"
-        -DINPUT=${SHADER_SPV}
-        -DOUTPUT=${SHADER_HDR}
-        -DSYMBOL=kBistaIspBenchSpv
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
-    DEPENDS "${SHADER_SPV}" "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
-    COMMENT "Embedding SPIR-V bytecode into bista_isp_bench_spv.h"
-)
+    add_custom_command(
+        OUTPUT "${SPV}"
+        COMMAND "${GLSLC_EXECUTABLE}" --target-env=vulkan1.3 -O "${SRC}" -o "${SPV}"
+        DEPENDS "${SRC}"
+        COMMENT "Compiling ${SHADER_NAME}.comp to Vulkan 1.3 SPIR-V"
+    )
+
+    add_custom_command(
+        OUTPUT "${HDR}"
+        COMMAND "${CMAKE_COMMAND}"
+            -DINPUT=${SPV}
+            -DOUTPUT=${HDR}
+            -DSYMBOL=${SYMBOL_NAME}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
+        DEPENDS "${SPV}" "${CMAKE_CURRENT_SOURCE_DIR}/bin2header.cmake"
+        COMMENT "Embedding SPIR-V bytecode into ${SHADER_NAME}_spv.h"
+    )
+    set(${OUT_HDR_VAR} "${HDR}" PARENT_SCOPE)
+endfunction()
+
+bista_compile_shader("bista_isp_bench" "kBistaIspBenchSpv" SHADER_BENCH_HDR)
+bista_compile_shader("bista_isp_yuv"   "kBistaIspYuvSpv"   SHADER_YUV_HDR)
+bista_compile_shader("bista_isp_raw"   "kBistaIspRawSpv"   SHADER_RAW_HDR)
 
 add_library(bista_native SHARED
     bista_jni.cpp
@@ -41,7 +49,12 @@ add_library(bista_native SHARED
     bista_vulkan_lab.cpp
     bista_storage_adpf.cpp
     bista_imu_sync.cpp
-    "${SHADER_HDR}"
+    bista_hypergimbal.cpp
+    bista_egl_presenter.cpp
+    bista_vulkan_engine.cpp
+    "${SHADER_BENCH_HDR}"
+    "${SHADER_YUV_HDR}"
+    "${SHADER_RAW_HDR}"
 )
 
 target_include_directories(bista_native PRIVATE
@@ -51,6 +64,7 @@ target_include_directories(bista_native PRIVATE
 
 target_compile_definitions(bista_native PRIVATE
     VK_USE_PLATFORM_ANDROID_KHR=1
+    EGL_EGLEXT_PROTOTYPES=1
 )
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
@@ -65,5 +79,7 @@ target_link_libraries(bista_native PRIVATE
     mediandk
     android
     vulkan
+    EGL
+    GLESv3
     log
 )

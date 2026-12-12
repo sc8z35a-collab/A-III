@@ -9,6 +9,25 @@
 
 ---
 
+## 0. 実機検証済み POCO F7 シリコン確定パラメータ（Phase 0: `2026-12-12` 実測）
+
+実機レポート [`docs/experiments/poco_f7_phase0_20261212.json`](./experiments/poco_f7_phase0_20261212.json)（`25053PC47G` / `onyx` / `SM8735` / `OS4.0.2.0.XOLMIXM` / Android 17 `API 37`）により確定したハードウェア定数：
+
+- **完全無音（Exp-01）**: `CONFIRMED_SILENT`（`mustPlayFlag = true` 環境下で背面 `0`・前面 `1` とも純粋 Camera2 NDK で完全無音）。Xiaomi Camera Extensions = `0` 種。
+- **全 5 カメラ `LEVEL_3` + `RAW16/RAW10`（Exp-02/03/14）**:
+  - `id="0"`（背面メイン IMX882）：`4096×3072` / `4096×2304`、CFA = **`BGGR`（`3`）**、RS歪み = **`26.26 ms`**、実測 `30.01 fps`、露光幅 `51.28 µs – 1.0 s`（**`14.25 stop`**）、純アナログ ISO `50–2239`、動的レンジ `STANDARD / HLG10`。
+  - `id="1"`（前面 OV20B）：`2592×1944`（RAW16/RAW10）、RS歪み = **`19.44 ms`**、実測 `30.00 fps` → **Path B（1.5× GPU TAA-SR → 4K DirectLog/HLG10）** 確定。
+  - `id="2"`（**隠し超広角 OV08F 開放**）：`3264×2448`（8MP `LEVEL_3` RAW16/RAW10）。`id="3","4"` は論理マルチカム `[0, 2]`。
+  - `50MP MAX_RESOLUTION` HAL はロック（`null`）→ 静止画超高解像度は `4096×3072` RAW マルチフレーム合成（PixelShift-Ultra / MFSR）を主軸に確定。
+- **Adreno 825 Vulkan 1.3.284（Exp-04/07）**: `AHardwareBuffer` ゼロコピー全通過（RGBA / YUV `extFmt=647` / RAW Blob 16MB / 実カメラ 25/25f）。4K DirectLog+RSワープ SPIR-V 演算 **`0.579 ms`（1,726.5 fps）**。ADPF 5スレッド＆Thermal Lv.0 確認。
+- **UFS 4.1 & NEON（Exp-05）**: `fdatasync` 込み持続書込 **`1,177.48 MB/s`**（ピーク `2,643.74 MB/s`）。NEON 8スレッド DPCM 圧縮は 4K **`3.00 ms`（333 fps）** / 8K **`6.95 ms`（144 fps）**。
+- **HW エンコーダ（Exp-06/09）**: `c2.qti.hevc.encoder` 上限 **`7680×7680` / `4K@96fps` / `8K@24fps` / `160 Mbps`**、`c2.qti.hevc.encoder.hdr` は **`4K@60fps` / `160 Mbps`**（`Eclipsa=false`、`CQ` は HEIF 512px のみ → 高ビットレート VBR 採用）。FHD `1920×1080@240fps` ネイティブ HFR 確認。
+- **HyperGimbal IMU & OIS 制約（Exp-11）**: `lsm6dsv` 非補正ジャイロ **`465.5 Hz`**（`p99=2.19 ms`）・`CLOCK_BOOTTIME` 同期。`STATISTICS_OIS_SAMPLES` 非公開（`0` バッチ）→ HyperGimbal 極限安定化／360° Horizon Lock 時は **OIS OFF 固定** で OIS-EIS 干渉を完全排除。
+- **Hexagon NPU（Exp-08）**: `FEATURE_NPU=false` だが `/vendor/lib64/libQnnHtp.so`・`libcdsprpc.so`・`/dev/fastrpc-cdsp` など QNN HTP 経路 **7/7 検出**。
+- **FGS / デュアルカム / 画面（Exp-13/14）**: 画面オフ FGS **`408` フレーム連続取得（Thermal Lv.0）**、同時デュアルカム **`[0, 1]`**、空き RAM `5.27/10.97 GB`（プリレコード推奨 `971 MB`）、ディスプレイ **`3200 nits` / `120 Hz` HDR**。
+
+---
+
 ## 1. POCO F7 物理性能100%飽和バジェット
 
 POCO F7 に搭載された全シリコン（CPU・GPU・NPU・Triple ISP・IMU・RAM・UFS 4.1・12-bit 3200 nits pOLED・LRA）を余すことなく並列稼働させるリソース配分設計。

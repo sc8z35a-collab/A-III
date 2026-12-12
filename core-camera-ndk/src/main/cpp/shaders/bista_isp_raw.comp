@@ -1,0 +1,307 @@
+#version 460
+// BISTA Phase 1 Adreno 825 Vulkan 1.3 Real-Time 16-bit Bayer RAW ISP Shader
+// Tuned for POCO F7 verified sensors:
+//   - Rear Main IMX882 (id=0): 4096x3072 / 4096x2304, CFA=3 (BGGR), RS=26.26ms
+//   - Rear Ultra-Wide OV08F (id=2): 3264x2448, dynamic CFA
+//   - Front OV20B (id=1): 2592x1944, RS=19.44ms -> 1.5x TAA-SR 4K DirectLog
+//
+// Pipeline:
+//   1) 16-strip Per-Scanline HyperGimbal + RS-Undo + 360° Horizon Lock
+//   2) Malvar-He-Cutler 5x5 Edge-Directed Bayer Demosaic (dynamic CFA 0..3)
+//   3) Black-Level Subtraction + Real WB Gains + Live 3x3 Sensor CCM
+//   4) TAA-SR Temporal Super-Resolution + BISTA-Log / HLG10 / Rec.709
+//   5) Dual Output (Clean Video + Monitored Viewfinder) + GPU 64x32 Luma Waveform
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RawInput {
+    uint rawPacked[]; // 2 x uint16 samples packed per uint32
+};
+
+layout(set = 0, binding = 1) uniform sampler2D uHistoryTex;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D uOutClean;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uOutPreview;
+
+layout(std430, set = 0, binding = 4) buffer ScopeBuffer {
+    uint waveform[2048]; // 32 x 64
+    uint stats[8];
+};
+
+layout(std140, set = 0, binding = 5) uniform RawIspUbo {
+    vec4 stripRows[48];   // 16 x mat3 scanline warp matrices
+    vec4 ccmRow0;         // Sensor RGB -> Linear Rec.709/sRGB row 0
+    vec4 ccmRow1;         // row 1
+    vec4 ccmRow2;         // row 2
+    vec4 wbAndBlack;      // x=gainR, y=gainG, z=gainB, w=blackLevel
+    vec4 rawMeta;         // x=invWhiteRange, y=rowStridePixels, z=cfaPattern(0..3), w=unused
+} ubo;
+
+layout(push_constant) uniform PushParams {
+    uint outWidth;
+    uint outHeight;
+    uint inWidth;
+    uint inHeight;
+    float zoomFactor;
+    float cropScale;
+    float focalNorm;
+    float taaWeight;
+    uint colorMode;        // 0=Rec.709, 1=BISTA-Log, 2=HLG10
+    uint flags;            // bit0=previewLut, bit1=peaking, bit2=zebra
+    float peakingStrength;
+    float zebraThreshold;
+    float evGain;
+    float wbTemp;
+    float wbTint;
+    uint frameIndex;
+} pc;
+
+float readRaw(int x, int y) {
+    int cx = clamp(x, 0, int(pc.inWidth) - 1);
+    int cy = clamp(y, 0, int(pc.inHeight) - 1);
+    uint stridePx = uint(ubo.rawMeta.y);
+    uint idx = uint(cy) * stridePx + uint(cx);
+    uint packed = rawPacked[idx >> 1u];
+    uint raw16 = ((idx & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+    return max(0.0, (float(raw16) - ubo.wbAndBlack.w) * ubo.rawMeta.x);
+}
+
+// Color at (x,y): 0=R, 1=Gr, 2=Gb, 3=B
+// Android CFA constants: 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
+int bayerColor(int x, int y, int cfa) {
+    int px = x & 1;
+    int py = y & 1;
+    int idx = (py << 1) | px;
+    if (cfa == 3) { // BGGR (POCO F7 Rear Main IMX882)
+        if (idx == 0) return 3;
+        if (idx == 1) return 2;
+        if (idx == 2) return 1;
+        return 0;
+    } else if (cfa == 0) { // RGGB
+        if (idx == 0) return 0;
+        if (idx == 1) return 1;
+        if (idx == 2) return 2;
+        return 3;
+    } else if (cfa == 1) { // GRBG
+        if (idx == 0) return 1;
+        if (idx == 1) return 0;
+        if (idx == 2) return 3;
+        return 2;
+    } else { // GBRG
+        if (idx == 0) return 2;
+        if (idx == 1) return 3;
+        if (idx == 2) return 0;
+        return 1;
+    }
+}
+
+// Malvar-He-Cutler 5x5 High-Quality Linear Demosaic
+vec3 demosaicMHC(int x, int y, int cfa) {
+    float c = readRaw(x, y);
+    int col = bayerColor(x, y, cfa);
+
+    float n1 = readRaw(x, y - 1);
+    float s1 = readRaw(x, y + 1);
+    float w1 = readRaw(x - 1, y);
+    float e1 = readRaw(x + 1, y);
+
+    float nw = readRaw(x - 1, y - 1);
+    float ne = readRaw(x + 1, y - 1);
+    float sw = readRaw(x - 1, y + 1);
+    float se = readRaw(x + 1, y + 1);
+
+    float n2 = readRaw(x, y - 2);
+    float s2 = readRaw(x, y + 2);
+    float w2 = readRaw(x - 2, y);
+    float e2 = readRaw(x + 2, y);
+
+    float R, G, B;
+    if (col == 0) { // R site
+        R = c;
+        G = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
+        B = (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
+    } else if (col == 3) { // B site
+        B = c;
+        G = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
+        R = (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
+    } else if (col == 1) { // Gr site (R is horizontal neighbors, B is vertical neighbors)
+        G = c;
+        R = (5.0 * c + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
+        B = (5.0 * c + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
+    } else { // Gb site (B is horizontal neighbors, R is vertical neighbors)
+        G = c;
+        B = (5.0 * c + 4.0 * (w1 + e1) - (nw + ne + sw + se + w2 + e2) + 0.5 * (n2 + s2)) * 0.125;
+        R = (5.0 * c + 4.0 * (n1 + s1) - (nw + ne + sw + se + n2 + s2) + 0.5 * (w2 + e2)) * 0.125;
+    }
+    return max(vec3(R, G, B), vec3(0.0));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return clamp(mix(lo, hi, greaterThan(c, vec3(0.0031308))), vec3(0.0), vec3(1.0));
+}
+
+vec3 linearToHlg(vec3 lin) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    lin = max(lin, vec3(0.0));
+    vec3 lo = sqrt(3.0 * lin);
+    vec3 hi = a * log(max(12.0 * lin - b, vec3(1e-6))) + c;
+    return clamp(mix(lo, hi, greaterThan(lin, vec3(1.0 / 12.0))), vec3(0.0), vec3(1.0));
+}
+
+vec3 linearToBistaLog(vec3 lin) {
+    const float cut = 0.0078125;
+    lin = max(lin, vec3(0.0));
+    vec3 lo = lin * 10.5402377 + 0.0729055;
+    vec3 hi = (log2(max(lin, vec3(cut))) + 9.72) / 17.52;
+    return clamp(mix(lo, hi, greaterThan(lin, vec3(cut))), vec3(0.0), vec3(1.0));
+}
+
+vec3 acesFilmicToneMap(vec3 x) {
+    x = max(x, vec3(0.0));
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
+}
+
+const mat3 kRec709To2020 = mat3(
+    0.627404, 0.069097, 0.016391,
+    0.329283, 0.919540, 0.088013,
+    0.043313, 0.011362, 0.895595
+);
+
+mat3 getStripMatrix(float vNorm) {
+    float f = clamp(vNorm, 0.0, 1.0) * 15.0;
+    int s0 = int(floor(f));
+    int s1 = min(s0 + 1, 15);
+    float frac = f - float(s0);
+
+    vec3 r0 = mix(ubo.stripRows[s0 * 3 + 0].xyz, ubo.stripRows[s1 * 3 + 0].xyz, frac);
+    vec3 r1 = mix(ubo.stripRows[s0 * 3 + 1].xyz, ubo.stripRows[s1 * 3 + 1].xyz, frac);
+    vec3 r2 = mix(ubo.stripRows[s0 * 3 + 2].xyz, ubo.stripRows[s1 * 3 + 2].xyz, frac);
+    return mat3(
+        r0.x, r1.x, r2.x,
+        r0.y, r1.y, r2.y,
+        r0.z, r1.z, r2.z
+    );
+}
+
+vec2 warpRawCoord(vec2 outUv) {
+    float aspect = float(pc.outWidth) / float(pc.outHeight);
+    float inAspect = float(pc.inWidth) / float(pc.inHeight);
+    float scaleX = (inAspect > aspect) ? (aspect / inAspect) : 1.0;
+    float scaleY = (inAspect > aspect) ? 1.0 : (inAspect / aspect);
+
+    float effZoom = max(1.0, pc.zoomFactor) * max(1.0, pc.cropScale);
+    vec2 centered = outUv - 0.5;
+    float x = centered.x * scaleX / effZoom;
+    float y = (centered.y * scaleY / effZoom) / inAspect;
+
+    mat3 R = getStripMatrix(outUv.y);
+    vec3 ray = R * vec3(x, y, pc.focalNorm);
+    float invZ = pc.focalNorm / max(ray.z, 0.05);
+    vec2 srcUv = clamp(vec2(ray.x * invZ + 0.5, ray.y * invZ * inAspect + 0.5), vec2(0.002), vec2(0.998));
+    return srcUv * vec2(pc.inWidth - 1u, pc.inHeight - 1u);
+}
+
+float luma709(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.outWidth || gy >= pc.outHeight) {
+        return;
+    }
+
+    vec2 outUv = (vec2(gx, gy) + 0.5) / vec2(pc.outWidth, pc.outHeight);
+    vec2 srcPx = warpRawCoord(outUv);
+    int ix = int(floor(srcPx.x));
+    int iy = int(floor(srcPx.y));
+    vec2 f = fract(srcPx);
+
+    int cfa = int(ubo.rawMeta.z + 0.5);
+
+    // Bilinear sub-pixel blend across Malvar-He-Cutler demosaiced quad for butter-smooth HyperGimbal warp
+    vec3 c00 = demosaicMHC(ix,     iy,     cfa);
+    vec3 c10 = demosaicMHC(ix + 1, iy,     cfa);
+    vec3 c01 = demosaicMHC(ix,     iy + 1, cfa);
+    vec3 c11 = demosaicMHC(ix + 1, iy + 1, cfa);
+    vec3 rawRgb = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+
+    // Apply sensor WB gains + manual WB temp/tint + EV trim
+    vec3 manualWb = vec3(
+        1.0 + pc.wbTemp * 0.22 + pc.wbTint * 0.06,
+        1.0 - pc.wbTint * 0.12,
+        1.0 - pc.wbTemp * 0.22 + pc.wbTint * 0.06
+    );
+    vec3 wbRgb = rawRgb * ubo.wbAndBlack.xyz * manualWb * pc.evGain;
+
+    // 3x3 Sensor -> Linear Rec.709 Color Correction Matrix
+    vec3 lin = max(vec3(
+        dot(ubo.ccmRow0.xyz, wbRgb),
+        dot(ubo.ccmRow1.xyz, wbRgb),
+        dot(ubo.ccmRow2.xyz, wbRgb)
+    ), vec3(0.0));
+
+    vec3 cleanEncoded;
+    if (pc.colorMode == 1u) {
+        cleanEncoded = linearToBistaLog(lin);
+    } else if (pc.colorMode == 2u) {
+        vec3 lin2020 = max(kRec709To2020 * lin, vec3(0.0));
+        cleanEncoded = linearToHlg(lin2020);
+    } else {
+        cleanEncoded = linearToSrgb(acesFilmicToneMap(lin * 1.15));
+    }
+
+    // TAA-SR Temporal Super-Resolution with neighborhood clamping
+    if (pc.taaWeight > 0.01 && pc.frameIndex > 0u) {
+        vec3 hist = texture(uHistoryTex, outUv).rgb;
+        vec3 quadSpread = max(abs(c10 - c00) + abs(c01 - c11), vec3(0.03));
+        vec3 clampedHist = clamp(hist, cleanEncoded - quadSpread, cleanEncoded + quadSpread);
+        cleanEncoded = mix(cleanEncoded, clampedHist, pc.taaWeight);
+    }
+
+    imageStore(uOutClean, ivec2(gx, gy), vec4(cleanEncoded, 1.0));
+
+    // Monitored Viewfinder
+    vec3 viewRgb = cleanEncoded;
+    bool previewLutOn = (pc.flags & 1u) != 0u;
+    if ((pc.colorMode == 1u || pc.colorMode == 2u) && previewLutOn) {
+        viewRgb = linearToSrgb(acesFilmicToneMap(lin * 1.15));
+    }
+
+    // Focus Peaking
+    if ((pc.flags & 2u) != 0u && pc.peakingStrength > 0.01) {
+        float grad = length(vec2(luma709(c10 - c00), luma709(c01 - c00))) * 2.5;
+        float thresh = mix(0.20, 0.05, pc.peakingStrength);
+        if (grad > thresh) {
+            viewRgb = mix(viewRgb, vec3(0.0, 0.96, 1.0), clamp((grad - thresh) * 5.5, 0.0, 0.85));
+        }
+    }
+
+    // Zebra
+    float cleanLuma = luma709(cleanEncoded);
+    if ((pc.flags & 4u) != 0u && cleanLuma >= pc.zebraThreshold) {
+        uint stripe = ((gx + gy + pc.frameIndex * 2u) >> 3u) & 1u;
+        if (stripe == 0u) {
+            viewRgb = mix(viewRgb, vec3(1.0, 0.18, 0.18), 0.72);
+        }
+    }
+
+    imageStore(uOutPreview, ivec2(gx, gy), vec4(viewRgb, 1.0));
+
+    // GPU Luma Waveform Scope
+    if (((gx & 3u) == 0u) && ((gy & 3u) == 0u)) {
+        uint col = min(63u, (gx * 64u) / pc.outWidth);
+        uint row = min(31u, uint(clamp(cleanLuma, 0.0, 1.0) * 31.99));
+        atomicAdd(waveform[row * 64u + col], 1u);
+        atomicAdd(stats[0], uint(cleanLuma * 255.0));
+        atomicAdd(stats[1], 1u);
+        if (cleanLuma >= 0.98) {
+            atomicAdd(stats[2], 1u);
+        }
+    }
+}

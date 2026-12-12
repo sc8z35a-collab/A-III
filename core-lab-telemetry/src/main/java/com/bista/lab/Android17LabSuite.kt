@@ -260,7 +260,18 @@ class Android17LabSuite(private val context: Context) {
         val hasRaw14 = fmtReport.getJSONObject("RAW14(API37)").optBoolean("supportedStd")
         val hasRaw10 = fmtReport.getJSONObject("RAW10").optBoolean("supportedStd")
         val hasRaw16 = fmtReport.getJSONObject("RAW_SENSOR(16)").optBoolean("supportedStd")
+
+        // Phase 0.5 extra probe: check whether 4096x2304 RAW10 runs at 60fps when AE target range is [60, 60]
+        val raw10At60Probe = if (hasRaw10) {
+            JSONObject(
+                BistaNativeBridge.runNdkStreamBenchmarkFps(rearId, ImageFormat.RAW10, 4096, 2304, 1400, false, 60)
+            )
+        } else {
+            JSONObject().put("ok", false).put("note", "RAW10 unsupported")
+        }
+
         val fps = liveBench.optDouble("measuredFps", 0.0)
+        val raw10Fps = raw10At60Probe.optDouble("measuredFps", 0.0)
         val skew = liveBench.optDouble("rollingShutterSkewMs", 0.0)
 
         val json = JSONObject().apply {
@@ -268,8 +279,9 @@ class Android17LabSuite(private val context: Context) {
             put("colorFilterArrangement", cc.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: -1)
             put("formats", fmtReport)
             put("liveRawStreamBenchmark", liveBench)
+            put("raw10_4096x2304_at60fpsProbe", raw10At60Probe)
         }
-        val headline = "RAW14=$hasRaw14 RAW10=$hasRaw10 RAW16=$hasRaw16 | 実測 %.1f fps | RS=%.2f ms".format(fps, skew)
+        val headline = "RAW10=$hasRaw10(60狙い=%.1ffps) RAW16=$hasRaw16(%.1ffps) | RS=%.2f ms".format(raw10Fps, fps, skew)
         val status = if (liveBench.optBoolean("ok") && (hasRaw16 || hasRaw10 || hasRaw14)) {
             ExperimentStatus.PASS
         } else {
@@ -607,11 +619,13 @@ class Android17LabSuite(private val context: Context) {
             }
         }
 
+        val safeResonantHz: Any = if (resonantHz.isFinite()) resonantHz.toDouble() else JSONObject.NULL
+        val safeQFactor: Any = if (qFactor.isFinite()) qFactor.toDouble() else JSONObject.NULL
         val json = JSONObject().apply {
             put("hasVibrator", vib.hasVibrator())
             put("hasAmplitudeControl", hasAmp)
-            put("resonantFrequencyHz", resonantHz)
-            put("qFactor", qFactor)
+            put("resonantFrequencyHz", safeResonantHz)
+            put("qFactor", safeQFactor)
             put("primitivesSupported", JSONObject().apply {
                 put("LOW_TICK", primSupport[0])
                 put("TICK", primSupport[1])
@@ -620,7 +634,8 @@ class Android17LabSuite(private val context: Context) {
             put("oisDataModeOnSupported", oisDataSupported)
             put("lraMicroDitheringSweep", pulseResults)
         }
-        val headline = "LRA共振=%.0fHz Amp=$hasAmp LOW_TICK=${primSupport[0]} | OIS_DATA=$oisDataSupported".format(resonantHz)
+        val resLabel = if (resonantHz.isFinite()) "%.0fHz".format(resonantHz) else "N/A"
+        val headline = "LRA共振=$resLabel Amp=$hasAmp LOW_TICK=${primSupport[0]} | OIS_DATA=$oisDataSupported"
         return Triple(if (vib.hasVibrator()) ExperimentStatus.PASS else ExperimentStatus.LIMITED, headline, json)
     }
 

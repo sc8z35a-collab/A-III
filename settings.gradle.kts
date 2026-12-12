@@ -23,5 +23,6 @@ dependencyResolutionManagement {
 rootProject.name = "BISTA"
 include(":app")
 include(":core-camera-ndk")
+include(":core-video-cinema")
 include(":core-fgs-runtime")
 include(":core-lab-telemetry")
