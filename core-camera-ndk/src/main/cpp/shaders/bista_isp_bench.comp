@@ -1,0 +1,91 @@
+#version 460
+// BISTA Phase 0 Adreno 825 Vulkan 1.3 Compute Benchmark Shader (Exp-07)
+// Simulates real-time 4K DirectLog ISP + Per-Scanline Rolling-Shutter Mesh Warp:
+// 1) Sub-pixel scanline warp coordinate calculation (HyperGimbal simulation)
+// 2) Linearized RGGB 2x2 quad demosaic + black-level subtraction + white-balance gain
+// 3) 3x3 Color Matrix (Sensor RGB -> Linear Rec.2020)
+// 4) BISTA-Log transfer curve (10-bit packed RGB10A2 output)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawInput {
+    uint rawPacked[]; // 2 x uint16 Bayer samples packed per uint32
+};
+
+layout(std430, binding = 1) writeonly buffer LogOutput {
+    uint outRgb10a2[];
+};
+
+layout(push_constant) uniform PushParams {
+    uint width;
+    uint height;
+    float blackLevel;
+    float invWhiteRange;
+    float warpSkewX;
+    float warpSkewY;
+    float gainR;
+    float gainB;
+} pc;
+
+float readRawSample(int x, int y) {
+    int cx = clamp(x, 0, int(pc.width) - 1);
+    int cy = clamp(y, 0, int(pc.height) - 1);
+    uint idx = uint(cy) * pc.width + uint(cx);
+    uint packed = rawPacked[idx >> 1u];
+    uint raw16 = ((idx & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+    return max(0.0, (float(raw16) - pc.blackLevel) * pc.invWhiteRange);
+}
+
+// BISTA-Log transfer (ACEScct-inspired smooth toe + log2 highlight shoulder)
+vec3 linearToBistaLog(vec3 lin) {
+    const float cut = 0.0078125;
+    vec3 lo = lin * 10.5402377 + 0.0729055;
+    vec3 hi = (log2(max(lin, vec3(cut))) + 9.72) / 17.52;
+    return clamp(mix(lo, hi, greaterThan(lin, vec3(cut))), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= pc.width || gy >= pc.height) {
+        return;
+    }
+
+    // Per-scanline rolling shutter + gimbal homography warp simulation
+    float vNorm = float(gy) / float(pc.height);
+    float uNorm = float(gx) / float(pc.width);
+    float sx = float(gx) + pc.warpSkewX * (vNorm - 0.5) * 18.0 + pc.warpSkewY * (uNorm - 0.5) * 6.0;
+    float sy = float(gy) + pc.warpSkewY * (vNorm - 0.5) * 14.0;
+
+    int bx = int(floor(sx)) & ~1;
+    int by = int(floor(sy)) & ~1;
+
+    // 2x2 RGGB Bayer bilinear/cross-gradient demosaic kernel
+    float r  = readRawSample(bx,     by    ) * pc.gainR;
+    float gr = readRawSample(bx + 1, by    );
+    float gb = readRawSample(bx,     by + 1);
+    float b  = readRawSample(bx + 1, by + 1) * pc.gainB;
+    float g  = 0.5 * (gr + gb);
+
+    // Local edge-aware sharpening / noise-preserving micro-detail tap
+    float gN = readRawSample(bx + 1, by - 2);
+    float gS = readRawSample(bx + 1, by + 2);
+    float gW = readRawSample(bx - 1, by    );
+    float gE = readRawSample(bx + 3, by    );
+    float lap = g - 0.25 * (gN + gS + gW + gE);
+    g = max(0.0, g + 0.12 * lap);
+
+    // 3x3 Sensor -> Linear Rec.2020 matrix (IMX882 baseline placeholder)
+    const mat3 ccm = mat3(
+        1.482, -0.341, -0.141,
+       -0.184,  1.326, -0.142,
+        0.021, -0.312,  1.291
+    );
+    vec3 linearRgb = max(vec3(0.0), ccm * vec3(r, g, b));
+    vec3 logRgb = linearToBistaLog(linearRgb);
+
+    uint r10 = uint(clamp(logRgb.r * 1023.0 + 0.5, 0.0, 1023.0));
+    uint g10 = uint(clamp(logRgb.g * 1023.0 + 0.5, 0.0, 1023.0));
+    uint b10 = uint(clamp(logRgb.b * 1023.0 + 0.5, 0.0, 1023.0));
+    outRgb10a2[gy * pc.width + gx] = r10 | (g10 << 10u) | (b10 << 20u) | (3u << 30u);
+}
