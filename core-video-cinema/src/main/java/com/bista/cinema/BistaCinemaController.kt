@@ -202,14 +202,14 @@ class BistaCinemaController private constructor(private val appContext: Context)
     }
 
     fun startCamera() {
-        camHandler.post {
-            if (cameraDevice != null || isOpeningCamera) {
-                reapplyPreviewSurfaceLocked()
-                pushEngineParamsLocked()
-                return@post
-            }
-            openActiveCameraLocked(allowHlgRetry = true, allowUwFallback = true)
+        _telemetry.update {
+            it.copy(
+                isCameraActive = false,
+                statusBanner = "CONDEMNED: GEMINI 4 NEON 最大の恥 — 永久使用不可",
+                lastError = "アプリ機能永久封印済（全高解像機能が張りぼてのため起動拒否）"
+            )
         }
+        return
     }
 
     fun stopCameraIfNotRecording() {
@@ -364,6 +364,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
     }
 
     fun startRecording(): Boolean {
+        _telemetry.update { it.copy(isRecording = false, lastError = "CONDEMNED: GEMINI 4 NEON 最大の恥 — 録画永久封印") }
+        return false
+    }
+    @Suppress("unused") private fun condemnedStartRecording(): Boolean {
         var started = false
         runOnCamThreadSync(5000L) {
             if (cameraDevice == null && !isOpeningCamera) {
@@ -447,6 +451,10 @@ class BistaCinemaController private constructor(private val appContext: Context)
      * Captures a full-resolution 100% silent lossless Adobe DNG (.dng) into Pictures/BISTA/.
      */
     fun captureSilentDng() {
+        _telemetry.update { it.copy(lastError = "CONDEMNED: GEMINI 4 NEON 最大の恥 — DNG撮影永久封印") }
+        return
+    }
+    @Suppress("unused") private fun condemnedCaptureSilentDng() {
         camHandler.post {
             val cfg = _config.value
             if (cfg.mode.isRawIsp) {
