@@ -23,6 +23,7 @@ android {
 
 dependencies {
     implementation(project(":core-camera-ndk"))
+    implementation(project(":core-video-cinema"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
 }

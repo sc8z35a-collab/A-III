@@ -288,7 +288,8 @@ std::string runNdkStreamBenchmark(
     int32_t width,
     int32_t height,
     int32_t durationMs,
-    bool fireSilentStill) {
+    bool fireSilentStill,
+    int32_t targetFps) {
     ACameraManager* mgr = ACameraManager_create();
     if (!mgr) return R"({"ok":false,"error":"ACameraManager_create failed"})";
 
@@ -352,9 +353,13 @@ std::string runNdkStreamBenchmark(
     ACameraDevice_createCaptureRequest(device, TEMPLATE_RECORD, &req);
     ACaptureRequest_addTarget(req, target);
 
-    // Request OIS data reporting + disable heavy OEM NR/edge where possible
+    // Request OIS data reporting + explicit target FPS range when requested (e.g. 60fps RAW10 test)
     uint8_t oisDataOn = ACAMERA_STATISTICS_OIS_DATA_MODE_ON;
     ACaptureRequest_setEntry_u8(req, ACAMERA_STATISTICS_OIS_DATA_MODE, 1, &oisDataOn);
+    if (targetFps > 0) {
+        int32_t fpsRange[2] = {targetFps, targetFps};
+        ACaptureRequest_setEntry_i32(req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fpsRange);
+    }
 
     ACameraCaptureSession_captureCallbacks capCb{};
     capCb.context = &ctx;
