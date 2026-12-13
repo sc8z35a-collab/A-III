@@ -1,28 +1,61 @@
-# BISTA — APEX-OVERDRIVE Native Computational Camera
+# 水瀬町の記録
 
-POCO F7（`25053PC47G` / `onyx` / HyperOS 4 `OS4.0.2.0.XOLMIXM` / Android 17・API 37）完全特化・動画最優先のネイティブ無音＆ハードウェア100%飽和カメラアプリ。
+**GEMINI 4 NEON　最大の恥**
 
-## ドキュメント＆実測レポート
-- [システム構造設計書 v3.0 APEX-OVERDRIVE（実測確定値反映済）](docs/ARCHITECTURE.md)
-- [Phase 0 POCO F7 実機ハードウェア検証レポート (2026-12-12)](docs/experiments/poco_f7_phase0_20261212.json)
+写真館の軒先にある赤い箱から、調査が始まります。人も車もいない水瀬町を歩き、宣伝と実装の食い違いをたどる一人称の探索ゲームです。町に散らばる6箱の記録を好きな順に集め、駅前通りの北端にある時計塔へ向かってください。
 
-## 現在のフェーズ: Phase 1 — Video-First Native Cinema Engine (`v0.2.0-phase1-cinema`)
-実機 POCO F7 で確定したハードウェア定数（`BGGR` CFA / RS歪み `26.26ms` & `19.44ms` / `466Hz lsm6dsv` ジャイロ / 隠し超広角 `ID=2` / `160 Mbps` HW HEVC / 画面オフ FGS）に基づき構築した完全無音シネマカメラ：
-- **3 レンズ＋超解像ズーム**: 隠し超広角 `0.6×` (`ID=2` OV08F)・背面メイン `1×` (`ID=0` IMX882)・`2×/4×` TAA-SR 超解像ズーム・インカメラ `FRONT 4K` (`ID=1` OV20B `2592×1944` → Adreno 825 1.5× TAA-SR 4K)
-- **Adreno 825 Vulkan 1.3 リアルタイム ISP**: ゼロコピー `AHardwareBuffer` (`PRIVATE/YUV/HLG10`) ＋ **Live 16-bit Bayer RAW16 5×5 Malvar-He-Cutler BGGR デモザイク**、`BISTA-Log` / `HLG10` / `Rec.709`、Rec.709 監視 LUT、フォーカスピーキング、ゼブラ、**64×32 GPU リアルタイム輝度ウェーブフォーム**
-- **BISTA HyperGimbal**: 専用 `466Hz` ネイティブ IMU スレッド（`CLOCK_BOOTTIME` 同期）による 16 ストリップ走査線別 RS 歪み除去・速度適応平滑化・**360° 水平維持（Horizon Lock）**・OIS 自動 OFF ロック
-- **シネマ録画 & 画面オフ FGS & 15秒プリレコード**: `c2.qti.hevc.encoder(.hdr)` 最大 **160 Mbps 10-bit HEVC**（4K60 / 4K30 RAW ISP / FHD 120・240fps HFR）＋ 48kHz 320kbps AAC 録音、**15秒プリレコード・タイムマシン**、**画面オフ継続録画 FGS**（通知バーから無音フル解像度 Adobe `.dng` 撮影可能）
-- **APEX Hardware Lab（Phase 0.5）**: アプリ内 `LAB` タブに `Exp-01`〜`Exp-14` を常設（`Exp-10` NaN 修正済 + `4096×2304 RAW10 @ 60fps` 実測プローブ追加）
+**[Android 用 APK をダウンロード](https://github.com/sc8z35a-collab/A-III/raw/refs/heads/main/dist/Minase.apk)**　・　[SHA-256](dist/Minase.apk.sha256)
 
-### ビルド要件
-- JDK 21+
-- Android SDK Platform 37.2 (`platforms;android-37.2`) / Build-Tools 37.0.0
-- Android NDK 30.0.16248370 / CMake 3.31.6
-- `minSdk = 37`, `targetSdk = 37`, `compileSdk = 37.2` (Android 17 QPR2)
+![水瀬町の商店街](docs/street.jpg)
 
-### ビルド手順
-```bash
-# R8最適化＋ネイティブシンボルストリップ済み実機APK（arm64-v8a / 16KBページアライメント）
-./gradlew :app:assembleRelease
+## インストール
+
+Android 8.0 以降、OpenGL ES 3.0 と WebGL 2 対応の Android System WebView が必要です。スマートフォンを横向きにして起動してください。大画面端末などで OS が横向きを固定しない場合は、端末を回転してください。
+
+アプリ ID は旧 BISTA と同じ `com.bista.apex.lab` です。配布 APK は新しい鍵で署名しています。署名が異なる旧版から上書きできないときは、必要なデータを退避してから旧版をアンインストールしてください。アンインストールやアプリデータの消去で、このゲームの進行状況も消えます。
+
+## 操作
+
+| 操作 | タッチ | キーボードとマウス |
+| --- | --- | --- |
+| 歩く | 画面左側をドラッグ | W・A・S・D |
+| 見回す | 画面右側をドラッグ | ドラッグまたは矢印キー |
+| 記録を開く | 箱のそばで「調べる」 | E |
+| 行き先を選ぶ | 右上の地図から地点を選ぶ | M |
+| 資料を読み返す | 右上の記録帳 | J |
+| 町に戻る | 閉じるボタンか端末の「戻る」 | Esc |
+
+![水瀬町案内図と現在地](docs/map.jpg)
+
+地図の青い矢印が現在地、緑の家の白い切り欠きが玄関です。駅前の町家、畑のそばの平屋、川向こうの茅葺きなど **24軒** に歩いて入れます。表示される距離は直線距離です。川は2本の橋のどちらかを渡ってください。地点と発見した記録は端末内に自動保存されます。
+
+![川と柳橋](docs/river.jpg)
+
+![民家の板間と座敷](docs/house.jpg)
+
+## 収録資料と素材
+
+- [旧版の記録](https://github.com/sc8z35a-collab/A-III/blob/9f42f5dac2f6fc1176afa1efe1c332525f14a5a75c0577d2ab6ca33772cf3428/app/src/main/java/com/bista/app/ShameEvidenceData.kt)から、46件の本文・出典・コード例、10件の引用、5件の履歴を収録しました。技術評価と行番号は当時の記述です。町、登場する店舗と探索用の物語はフィクションです。
+- 提供された24枚の3×3シートを WebP に変換し、計216区画から210区画を景観と建物の描画に使用しています。シートの境目を除き、各区画を個別に縮小・反復して表示します。
+- 空は Poly Haven の [Kloofendal 48d Partly Cloudy (Pure Sky)](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky)（CC0）。樹冠と低木には本作用に生成した透過素材を使用しました。窓と川面の映り込みには町で作成した静的なキューブマップを使います。画面例はゲームの描画エンジンを Chromium で動かしたものです。
+- 光と影の描画はラスタライズ、シャドウマップと接地陰影です。レイトレーシングは使用しません。カメラ、マイク、録画、常駐サービス、通信、旧計測モジュールはありません。アプリが要求する Android 権限はありません。
+
+## ビルドと確認
+
+JDK 21、Android SDK Platform 37.2、Build Tools 37.0.0、Node.js 22 以降を使います。ゲームの実行に Node.js、CDN、外部サーバーは不要です。
+
+```sh
+node --test tests/town.test.mjs
+./gradlew :app:lintRelease :app:assembleRelease
+(cd dist && sha256sum -c Minase.apk.sha256)
 ```
-出力APK: `app/build/outputs/apk/release/app-release.apk`
+
+`assembleRelease` の出力は `app/build/outputs/apk/release/app-release-unsigned.apk` です。手元で試すには `./gradlew :app:assembleDebug` も使えます。GitHub Actions のテスト APK はビルドごとに一時鍵で署名します。配布用の秘密鍵はリポジトリに含めません。
+
+画面テストには Playwright と Chromium を使います。タッチ操作、経路、復元、記録の開閉、時計塔の解放条件を確認できます。
+
+```sh
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+node tests/webview.cjs
+```

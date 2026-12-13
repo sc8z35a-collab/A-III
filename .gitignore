@@ -11,9 +11,13 @@ local.properties
 # Keystores & secrets
 *.jks
 *.keystore
-!debug.keystore
+*.p12
+*.pass
 
 # OS / Misc
 .DS_Store
 *.log
 captures/
+
+# Local browser test dependencies
+node_modules/

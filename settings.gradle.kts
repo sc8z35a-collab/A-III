@@ -1,12 +1,6 @@
 pluginManagement {
     repositories {
-        google {
-            content {
-                includeGroupByRegex("com\\.android.*")
-                includeGroupByRegex("com\\.google.*")
-                includeGroupByRegex("androidx.*")
-            }
-        }
+        google()
         mavenCentral()
         gradlePluginPortal()
     }
@@ -20,9 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "BISTA"
+rootProject.name = "Minase"
 include(":app")
-include(":core-camera-ndk")
-include(":core-video-cinema")
-include(":core-fgs-runtime")
-include(":core-lab-telemetry")
